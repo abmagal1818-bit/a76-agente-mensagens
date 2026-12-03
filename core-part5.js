@@ -107,7 +107,7 @@
   try {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
-        model: "claude-sonnet-4-5",
+        model: "claude-sonnet-5-5",
         max_tokens: 500,
         system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual),
         messages: conversas[from].slice(-30)
