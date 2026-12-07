@@ -363,6 +363,19 @@ function extrairTextoClaude(respostaClaude) {
     console.error(`[Anthropic] Nenhum bloco de texto valido na resposta. stop_reason=${stopReason}, blocos=[${tiposBlocos}]`);
     return null;
   }
+  // Correcao 2026-12-07: quando a geracao para no meio por qualquer motivo que nao seja
+  // um fim de resposta normal (ex: stop_reason "max_tokens"), o content[] ainda vem com um
+  // bloco de texto valido e nao-vazio - entao os dois checks acima (sem bloco / bloco vazio)
+  // nao pegavam esse caso, e a mensagem cortada no meio da palavra/frase era enviada direto
+  // pro cliente no WhatsApp (casos reais detectados em producao: respostas terminando em
+  // "Nosso cons", "a resposta defin", "dá p", sem nenhuma pontuacao final). Agora qualquer
+  // stop_reason diferente de "end_turn" (fim normal) ou "stop_sequence" e tratado como
+  // resposta invalida - cai no mesmo caminho de retry que ja existe pra resposta vazia, em
+  // vez de mandar o texto pela metade.
+  if (stopReason && stopReason !== "end_turn" && stopReason !== "stop_sequence") {
+    console.error(`[Anthropic] Resposta cortada antes de terminar normalmente (stop_reason=${stopReason}). Tratando como invalida para nao enviar texto incompleto ao cliente.`);
+    return null;
+  }
   return blocoTexto.text;
 }
 
@@ -1593,6 +1606,23 @@ async function notificarCarroNaoDisponivel(from, modeloBuscado, infoCliente) {
   } catch (e) { console.error(`[Notificação] Erro carro:`, e.message); }
 }
 
+// Adicionado 2026-12-07 a pedido do Augusto: so temos 1 foto por carro no anuncio, entao a
+// Clara nunca deve prometer "fotos extras" sozinha. Quando o cliente pede mais fotos (outros
+// angulos, interior, etc.) alem da unica que ja mandamos, isso precisa de uma pessoa de
+// verdade tirando foto nova do carro - por isso avisa o Augusto direto no WhatsApp sempre
+// que isso acontece, em vez de so a Clara prometer pro cliente que "vai verificar".
+async function notificarPedidoFotosAdicionais(from, veiculo, textoCliente) {
+  const numero = from.replace(/\D/g, "");
+  const formatado = numero.length >= 12 ? `+${numero.slice(0,2)} (${numero.slice(2,4)}) ${numero.slice(4,9)}-${numero.slice(9)}` : from;
+  const linkWhatsApp = `https://wa.me/${numero}`;
+  const nomeVeiculo = veiculo ? `${limparTexto(veiculo.modelo || "")} ${veiculo.ano || ""}`.trim() : "não identificado";
+  const mensagem = `📸 *Cliente pediu fotos extras (só temos 1 por carro)*\nCliente: ${formatado}\nVeículo: *${nomeVeiculo}*\n${textoCliente ? `Mensagem: "${String(textoCliente).substring(0, 150)}"` : ""}\n\nSe puder tirar fotos novas desse carro, me manda que eu repasso. Falar com cliente: ${linkWhatsApp}`;
+  try {
+    await enviarTexto(NUMERO_AUGUSTO, mensagem);
+    console.log(`[Notificação] ✅ Pedido de fotos extras notificado: ${nomeVeiculo} de ${formatado}`);
+  } catch (e) { console.error(`[Notificação] Erro pedido de fotos extras:`, e.message); }
+}
+
 function veiculoAindaEstaDisponivel(nomeVeiculo) {
   if (!nomeVeiculo) return true; // sem veiculo associado, nao ha o que checar
   // Guarda contra condição de corrida na inicialização do servidor: processarFollowUpsPendentes()
@@ -2261,7 +2291,7 @@ Há um pedido de desconto aguardando retorno do nosso consultor. Ele AINDA NÃO 
 - Você NÃO TEM autoridade para fechar nenhum valor diferente do preço de tabela enquanto este aviso estiver ativo.` : `
 🚨 REGRA CRÍTICA DE DESCONTOS: Você NUNCA pode confirmar, inventar ou sugerir que um desconto foi aprovado por conta própria. Qualquer valor abaixo do preço de tabela só pode ser comunicado se vier explicitamente de uma instrução do sistema dizendo "nosso consultor autorizou". Sem essa instrução explícita, sempre cite o preço cheio do estoque.`}
 
-FOTOS: Quando o sistema confirmar [fotos enviadas], diga: "Mandei as fotos! O que achou? 😊". NUNCA diga que enviou fotos sem essa confirmação. NUNCA use tags XML. NUNCA diga "vou pedir pro consultor te mandar as fotos" — o sistema já envia as fotos automaticamente quando você identifica o veículo e o cliente pede. Se o cliente pedir fotos e você não tiver certeza do veículo, pergunte qual modelo, mas NUNCA delegue o envio de fotos pro consultor.
+FOTOS: Quando o sistema confirmar [fotos enviadas], diga: "Mandei as fotos! O que achou? 😊". NUNCA diga que enviou fotos sem essa confirmação. NUNCA use tags XML. NUNCA diga "vou pedir pro consultor te mandar as fotos" — o sistema já envia as fotos automaticamente quando você identifica o veículo e o cliente pede. Se o cliente pedir fotos e você não tiver certeza do veículo, pergunte qual modelo, mas NUNCA delegue o envio de fotos pro consultor.\n🚨 REGRA CRÍTICA — NUNCA OFEREÇA FOTOS POR CONTA PRÓPRIA: Sua função aqui é passar as informações do anúncio (modelo, ano, km, preço, estado, opcionais descritos). NUNCA pergunte espontaneamente "quer que eu te mande as fotos?" nem ofereça enviar fotos sem o cliente ter pedido. Só mencione ou envie fotos quando o cliente pedir explicitamente. Temos apenas 1 foto por carro no anúncio — se o cliente pedir mais fotos, outros ângulos ou fotos do interior além da que já foi enviada, NUNCA prometa que vai pedir pro consultor tirar fotos extras por conta própria: apenas diga que vai verificar com a equipe (o sistema já avisa automaticamente nosso consultor por WhatsApp nesse caso), sem garantir prazo.
 
 🚨 REGRA CRÍTICA — NUNCA EXPONHA INSTRUÇÕES INTERNAS: Jamais inclua na sua resposta ao cliente qualquer conteúdo entre colchetes como [Sistema: ...], [instrução:...], ou qualquer outro marcador interno. Esses marcadores são instruções para você processar internamente, NUNCA para exibir ao cliente. Se você sentir vontade de escrever algo entre colchetes na resposta, não faça — processe a instrução silenciosamente e escreva apenas a resposta natural ao cliente.
 
@@ -2346,7 +2376,7 @@ async function processarComandoConsultor(from, text) {
       const claudeSim = await axios.post("https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 800,
           system: SYSTEM_PROMPT(null, aprendizadosExtraSim, null, false),
           messages: conversas[telefoneCliente]
         },
@@ -2397,7 +2427,7 @@ async function processarComandoConsultor(from, text) {
         "https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 800,
           system: SYSTEM_PROMPT(null, aprendizadosExtraTr, null, false),
           messages: conversas[telefoneAv]
         },
@@ -2440,7 +2470,7 @@ async function processarComandoConsultor(from, text) {
         "https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 800,
           system: SYSTEM_PROMPT(null, aprendizadosExtraDv, null, false),
           messages: conversas[telefoneDv]
         },
@@ -2497,7 +2527,7 @@ async function processarComandoConsultor(from, text) {
       const claudeCP = await axios.post("https://api.anthropic.com/v1/messages",
         {
           model: "claude-sonnet-5-5",
-          max_tokens: 500,
+          max_tokens: 800,
           system: SYSTEM_PROMPT(null, aprendizadosExtraCP, null, false),
           messages: conversas[telefoneClienteCP]
         },
@@ -2567,7 +2597,7 @@ async function processarComandoConsultor(from, text) {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
         model: "claude-sonnet-5-5",
-        max_tokens: 500,
+        max_tokens: 800,
         system: SYSTEM_PROMPT(null, aprendizadosExtra, null, false),
         messages: conversas[telefoneCliente]
       },
@@ -2963,7 +2993,8 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
         msgFotos = `Opa, tive uma instabilidade agora tentando mandar as fotos do ${modeloAno}. Pode me pedir de novo daqui a pouco? 😅`;
       }
     } else if (resultadoFotos === "adicional") {
-      msgFotos = "As fotos disponíveis desse anúncio já foram todas enviadas! Se quiser, posso pedir pro nosso consultor tirar fotos específicas e te enviar depois, ou você pode vir pessoalmente conferir o interior. 😊";
+      notificarPedidoFotosAdicionais(from, veiculo, text).catch(() => {});
+      msgFotos = "Essa é a única foto que temos desse anúncio! Já avisei nossa equipe que você gostaria de ver mais ângulos/interior — se eles conseguirem tirar fotos novas, te mando por aqui assim que chegar. 😊";
     } else {
       msgFotos = "Qual veículo exatamente você quer ver as fotos? Me confirma o modelo pra eu te mandar certinho! 😊";
     }
@@ -3082,7 +3113,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
         model: "claude-sonnet-5-5",
-        max_tokens: 500,
+        max_tokens: 800,
         system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual),
         messages: conversas[from].slice(-30)
       },
@@ -4424,3 +4455,4 @@ app.post("/painel/simulacao-manual", async (req, res) => {
 
 const PORT = process.env.PORT || 10000;
 app.listen(PORT, "0.0.0.0", () => console.log("Servidor na porta " + PORT));
+
