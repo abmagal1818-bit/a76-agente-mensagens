@@ -3455,6 +3455,26 @@ app.post("/webhook", async (req, res) => {
       if (status === "failed" && statusEvent.errors?.length) {
         motivoErro = statusEvent.errors.map(e => `${e.code}: ${e.title}`).join(" | ");
         console.error(`[StatusEntrega] ❌ Falha em ${wamid}:`, motivoErro);
+        // Adicionado 2026-12-07: falha real detectada (caso real: 2026-12-07, alerta de
+        // "novo cliente" pro Augusto - a chamada inicial retorna 200 com um wamid (por isso
+        // loga "[Notificação] ✅ Novo"), mas a entrega FALHA depois, de forma assincrona, via
+        // este webhook de status - normalmente codigo 131047 "Re-engagement message" (janela
+        // de 24h fechada com o numero do Augusto). Ate agora essa falha so era logada no
+        // console e, como a mensagem de notificacao nunca e salva na tabela "mensagens" (so
+        // o texto do cliente/Clara e salvo ali), o atualizarStatusEntrega acima nao encontra
+        // nenhuma linha pra atualizar - ou seja, a falha desaparecia sem deixar rastro nenhum
+        // no CRM. Agora, qualquer falha de entrega com erro 131047 tambem vira um alerta
+        // pendente (mesma tabela/mecanismo ja usado nas falhas sincronas), pra aparecer no
+        // painel em vez de sumir silenciosamente.
+        if (statusEvent.errors.some(e => e.code === 131047)) {
+          try {
+            await supabase.from("alertas_pendentes").insert({
+              texto: `⚠️ Uma notificação não foi entregue (janela de 24h do WhatsApp fechada - erro 131047). wamid: ${wamid}. Se for um alerta pra você (novo cliente, foto, pedido de fotos extras etc.), mande qualquer mensagem pro número da Clara pra reabrir a janela, e reveja as conversas recentes no painel pra não perder nada.`
+            });
+          } catch (e) {
+            console.error("[StatusEntrega] Erro ao salvar alerta pendente de falha 131047:", e.message);
+          }
+        }
       }
       atualizarStatusEntrega(wamid, status, motivoErro).catch(() => {});
       return;
