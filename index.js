@@ -1787,27 +1787,77 @@ async function notificarFotoComAnalise(from, imageBuffer, mimeType, analise, cap
   }
 }
 
+// 2026-12-13: fotos de clientes (inclusive CNH/RG) saiam no bucket PUBLICO "veiculos" e
+// qualquer um com o link abria. Agora vao para o bucket PRIVADO da Clara; o painel mostra
+// com link assinado que expira em 1 hora.
+const BUCKET_FOTOS_CLIENTES = process.env.BUCKET_FOTOS_CLIENTES || "a76-fotos-clientes";
+
 async function arquivarFotoCliente(urlTemporaria, mediaId, mimeType) {
   // A URL que a Meta devolve pra mídia recebida é assinada e expira rápido (horas, não dias).
-  // Baixamos o arquivo agora e guardamos uma cópia permanente no Supabase Storage,
-  // no mesmo bucket já usado pras fotos/vídeos de veículo, pra nunca perder a foto do cliente.
+  // Baixamos o arquivo agora e guardamos uma cópia permanente no bucket privado.
   try {
     const imgRes = await axios.get(urlTemporaria, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }, responseType: "arraybuffer" });
     const ext = (mimeType || "image/jpeg").split("/")[1]?.split("+")[0] || "jpg";
-    const nomeArquivo = `fotos-clientes/${mediaId}.${ext}`;
-    const { error } = await supabase.storage.from("veiculos").upload(nomeArquivo, imgRes.data, {
+    const nomeArquivo = `${mediaId}.${ext}`;
+    const { error } = await supabase.storage.from(BUCKET_FOTOS_CLIENTES).upload(nomeArquivo, imgRes.data, {
       contentType: mimeType || "image/jpeg",
       upsert: true
     });
     if (error) { console.error("[FotoCliente] Erro ao subir pro Storage:", error.message); return null; }
-    const { data: urlData } = supabase.storage.from("veiculos").getPublicUrl(nomeArquivo);
-    console.log(`[FotoCliente] ✅ Arquivada permanentemente: ${nomeArquivo}`);
-    return urlData?.publicUrl || null;
+    console.log(`[FotoCliente] ✅ Arquivada (privada): ${nomeArquivo}`);
+    return nomeArquivo;
   } catch (e) {
     console.error("[FotoCliente] Erro ao arquivar foto do cliente:", e.message);
     return null;
   }
 }
+
+async function linkAssinadoFotoCliente(caminho) {
+  try {
+    const { data, error } = await supabase.storage.from(BUCKET_FOTOS_CLIENTES).createSignedUrl(caminho, 60 * 60);
+    if (error) throw error;
+    return data?.signedUrl || null;
+  } catch (e) {
+    console.error("[FotoCliente] Erro ao gerar link assinado:", e.message);
+    return null;
+  }
+}
+
+// Migracao unica (idempotente): move as fotos antigas da Clara do bucket publico "veiculos"
+// (pasta fotos-clientes/) para o bucket privado e troca a URL publica pelo caminho privado.
+// So mexe nas fotos que aparecem nas conversas da Clara (tabela mensagens do schema dela).
+async function migrarFotosClientesParaPrivado() {
+  try {
+    const { data, error } = await supabase.from("mensagens").select("id, texto").eq("tipo", "client_foto").like("texto", "%/veiculos/fotos-clientes/%");
+    if (error) throw error;
+    let movidas = 0, falhas = 0;
+    for (const m of data || []) {
+      try {
+        const dados = JSON.parse(m.texto || "{}");
+        const antigo = (String(dados.url || "").match(/\/veiculos\/(fotos-clientes\/[^?]+)/) || [])[1];
+        if (!antigo) continue;
+        const novo = antigo.replace(/^fotos-clientes\//, "");
+        const { data: arquivo, error: errDown } = await supabase.storage.from("veiculos").download(antigo);
+        if (errDown) throw errDown;
+        const { error: errUp } = await supabase.storage.from(BUCKET_FOTOS_CLIENTES).upload(novo, Buffer.from(await arquivo.arrayBuffer()), { contentType: dados.mimeType || "image/jpeg", upsert: true });
+        if (errUp) throw errUp;
+        const novoTexto = JSON.stringify({ ...dados, url: null, caminho: novo, bucket: BUCKET_FOTOS_CLIENTES, arquivada: true });
+        const { error: errUpd } = await supabase.from("mensagens").update({ texto: novoTexto }).eq("id", m.id);
+        if (errUpd) throw errUpd;
+        const { error: errRm } = await supabase.storage.from("veiculos").remove([antigo]);
+        if (errRm) console.error(`[FotoCliente] Copiada mas nao removida do bucket publico (mensagem ${m.id}):`, errRm.message);
+        movidas++;
+      } catch (e) {
+        falhas++;
+        console.error(`[FotoCliente] Falha ao migrar foto da mensagem ${m.id}:`, e.message);
+      }
+    }
+    if (movidas || falhas) console.log(`[FotoCliente] Migracao para bucket privado: ${movidas} movidas, ${falhas} falhas`);
+  } catch (e) {
+    console.error("[FotoCliente] Erro na migracao para bucket privado:", e.message);
+  }
+}
+setTimeout(() => migrarFotosClientesParaPrivado(), 15000);
 
 async function registrarEnvioFotoConsultor(telefone, analise, caption, sucesso, erro) {
   try {
@@ -3856,8 +3906,10 @@ app.post("/webhook", async (req, res) => {
         try {
           const mediaRes = await axios.get(`https://graph.facebook.com/v25.0/${mediaId}`, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } });
           const urlTemporaria = mediaRes.data?.url || null;
-          const urlPermanente = urlTemporaria ? await arquivarFotoCliente(urlTemporaria, mediaId, mimeType) : null;
-          await salvarMensagem(from, "client_foto", JSON.stringify({ mediaId, url: urlPermanente || urlTemporaria, arquivada: !!urlPermanente, caption, mimeType }));
+          const caminhoPrivado = urlTemporaria ? await arquivarFotoCliente(urlTemporaria, mediaId, mimeType) : null;
+          await salvarMensagem(from, "client_foto", JSON.stringify(caminhoPrivado
+            ? { mediaId, url: null, caminho: caminhoPrivado, bucket: BUCKET_FOTOS_CLIENTES, arquivada: true, caption, mimeType }
+            : { mediaId, url: urlTemporaria, arquivada: false, caption, mimeType }));
         } catch (e) {
           await salvarMensagem(from, "client_foto", JSON.stringify({ mediaId, url: null, caption, mimeType }));
         }
@@ -4297,6 +4349,7 @@ app.get("/painel/chat/:tel", async (req, res) => {
       } else if (tipo === 'client_foto') {
         try {
           const dados = JSON.parse(m.texto || '{}');
+          if (dados.caminho) dados.url = await linkAssinadoFotoCliente(dados.caminho);
           const caption = dados.caption ? '<div style="font-size:11px;color:#aaa;margin-top:4px">' + String(dados.caption).replace(/</g,'&lt;') + '</div>' : '';
           if (dados.url) {
             conteudo = '<img src="' + dados.url + '" onclick="abrirFoto(this.src)" style="max-width:100%;border-radius:6px;display:block;cursor:zoom-in" onerror="this.style.display=\'none\';this.nextSibling.style.display=\'block\'">' +
