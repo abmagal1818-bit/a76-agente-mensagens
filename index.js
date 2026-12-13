@@ -814,13 +814,14 @@ function contemOfertaFinanciamentoConcreta(texto) {
   return /\d{1,3}\s*x\s*(?:de\s*)?r\$\s*[\d.,]+/i.test(texto);
 }
 
-async function temSimulacaoPendente(telefone) {
+async function temSimulacaoPendente(telefone, diasMax = null) {
   try {
-    const { data } = await supabase.from("simulacoes_credito")
+    let consulta = supabase.from("simulacoes_credito")
       .select("id")
       .eq("telefone", telefone)
-      .eq("status", "pendente")
-      .limit(1);
+      .eq("status", "pendente");
+    if (diasMax) consulta = consulta.gte("criado_em", new Date(Date.now() - diasMax * 24 * 60 * 60 * 1000).toISOString());
+    const { data } = await consulta.limit(1);
     return !!(data && data.length > 0);
   } catch (e) {
     console.error("[Crédito] Erro ao checar simulação pendente:", e.message);
@@ -1982,27 +1983,201 @@ async function transcreverAudio(mediaId) {
   } catch (e) { return null; }
 }
 
+// Le o JSON de classificacao devolvido pelo Haiku. Se vier fora do formato, cai no
+// comportamento antigo (trata como foto de veiculo e usa o texto como analise).
+function interpretarClassificacaoImagem(textoResposta) {
+  const bruto = String(textoResposta || "").trim();
+  try {
+    const json = JSON.parse(bruto.slice(bruto.indexOf("{"), bruto.lastIndexOf("}") + 1));
+    const tipo = ["documento", "veiculo", "outro"].includes(String(json.tipo).toLowerCase()) ? String(json.tipo).toLowerCase() : "veiculo";
+    const documentosValidos = ["CNH", "RG", "CPF", "COMPROVANTE", "OUTRO"];
+    const documento = documentosValidos.includes(String(json.documento || "").toUpperCase()) ? String(json.documento).toUpperCase() : "OUTRO";
+    return { tipo, documento, analise: json.analise ? String(json.analise).trim() : "" };
+  } catch (e) {
+    return { tipo: "veiculo", documento: "", analise: bruto };
+  }
+}
+
+// ===== Foto de documento = dados da simulacao de credito (2026-12-13) =====
+// Quando o cliente manda foto de CNH/RG/CPF/comprovante, a Clara:
+// 1) avisa o Augusto no WhatsApp que tem simulacao em andamento, com a(s) foto(s) do
+//    documento (o envio passa pelo interceptor dos avisos: fora da janela de 24h vira
+//    modelo aprovado ou alerta no painel);
+// 2) registra a simulacao como pendente (sem CPF: os dados estao na foto);
+// 3) responde o cliente confirmando o recebimento e, se faltar, pergunta a entrada.
+// Nenhum dado do documento e transcrito em log, banco ou mensagem.
+const NOMES_DOCUMENTO = { CNH: "CNH", RG: "RG", CPF: "CPF", COMPROVANTE: "comprovante", OUTRO: "documento" };
+const ultimoAvisoDocumento = {};
+
+async function enviarImagemParaAugusto(imagem, mimeType, legenda) {
+  const formData = new FormData();
+  formData.append("file", Buffer.from(imagem), { filename: "documento.jpg", contentType: mimeType || "image/jpeg" });
+  formData.append("messaging_product", "whatsapp");
+  const uploadRes = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/media`, formData,
+    { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, ...formData.getHeaders() } }
+  );
+  const image = { id: uploadRes.data.id };
+  if (legenda) image.caption = legenda.substring(0, 1024);
+  return enviarWhatsApp(NUMERO_AUGUSTO, { type: "image", image });
+}
+
+function detectarEntradaNoHistorico(historico) {
+  const historicoTexto = (historico || []).filter(m => m.role === "user").map(m => m.content || "").join(" \n ");
+  const match = historicoTexto.match(/entrada[^\d]{0,15}(r\$\s*)?([\d.,]+\s*(mil|k)?)/i)
+    || historicoTexto.match(/([\d.,]+\s*(mil|k)?)\s*(de\s*)?entrada/i);
+  if (!match) return null;
+  return String(match[2] || match[1] || "").trim() || null;
+}
+
+async function processarDocumentosSimulacao(from, documentos, outrasAnalises = []) {
+  if (!conversas[from]) {
+    const msgs = await buscarMensagens(from);
+    conversas[from] = msgs.slice(-20).map(m => ({ role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant", content: m.texto || "" }));
+  }
+  const estado = (await carregarColetaCreditoPendente(from)) || {};
+
+  let veiculo = estado.veiculo || null;
+  if (!veiculo) {
+    const v = encontrarVeiculoNoContexto("", conversas[from], estoqueAtual);
+    if (v) veiculo = `${limparTexto(v.modelo)} ${v.ano || ""}`.trim();
+  }
+  if (!veiculo) {
+    try {
+      const { data } = await supabase.from("clientes").select("veiculo_interesse").eq("telefone", from).limit(1);
+      veiculo = data?.[0]?.veiculo_interesse || null;
+    } catch (e) { /* segue sem veiculo */ }
+  }
+
+  const tipos = [...new Set(documentos.map(d => NOMES_DOCUMENTO[d.documento] || "documento"))];
+  const tiposTexto = tipos.join(" e ");
+  const temCnh = tipos.includes("CNH") ? "Sim (mandou foto da CNH)" : (estado.temCnh || null);
+  const entrada = estado.entrada || estado.entradaSugerida || detectarEntradaNoHistorico(conversas[from]);
+
+  // Frente e verso costumam chegar com alguns segundos de diferenca: avisa uma vez a cada 10 min.
+  const jaAvisouAgora = ultimoAvisoDocumento[from] && (Date.now() - ultimoAvisoDocumento[from] < 10 * 60 * 1000);
+  ultimoAvisoDocumento[from] = Date.now();
+
+  if (!jaAvisouAgora) {
+    const linkWhatsApp = `https://wa.me/${from.replace(/\D/g, "")}`;
+    const legenda = `📋 *Simulação de crédito em andamento*
+Cliente: ${formatarTelefone(from)}
+Mandou foto de: *${tiposTexto}*${documentos.length > 1 ? ` (${documentos.length} fotos)` : ""}
+${veiculo ? `Veículo de interesse: *${veiculo}*` : "Veículo de interesse: não identificado"}
+${entrada ? `Entrada: *${entrada}*` : "Entrada: ainda não informada"}
+Os dados do cliente estão na foto do documento (também no painel: ${BASE_URL}/painel).
+
+Falar com cliente: ${linkWhatsApp}
+Faça a simulação e responda aqui:
+✅ *SIMULACAO ${from} [resultado]*`;
+
+    let avisoEnviado = false;
+    try {
+      await enviarImagemParaAugusto(documentos[0].imagem, documentos[0].mimeType, legenda);
+      avisoEnviado = true;
+      for (const doc of documentos.slice(1)) {
+        await enviarImagemParaAugusto(doc.imagem, doc.mimeType, null).catch(e => console.error("[Foto→Documento] Erro ao repassar foto extra:", e.message));
+      }
+    } catch (e) {
+      console.error("[Foto→Documento] Erro ao repassar foto do documento (tentando so texto):", e.response?.data ? JSON.stringify(e.response.data) : e.message);
+      try {
+        await enviarTexto(NUMERO_AUGUSTO, `${legenda}\n\n(foto do documento na conversa do painel)`);
+        avisoEnviado = true;
+      } catch (e2) {
+        console.error("[Foto→Documento] Erro tambem no texto:", e2.response?.data ? JSON.stringify(e2.response.data) : e2.message);
+        // entregarAvisoForaDaJanela ja guarda o alerta no painel se o modelo falhar
+        if (e2.response?.data?.error?.code === 131047) { await entregarAvisoForaDaJanela(legenda, true); avisoEnviado = true; }
+      }
+    }
+    if (!avisoEnviado) {
+      try {
+        await supabase.from("alertas_pendentes").insert({ texto: `⚠️ Aviso de simulação que não chegou no seu WhatsApp:\n\n${legenda}` });
+      } catch (e3) { console.error("[Foto→Documento] Erro ao salvar alerta pendente:", e3.message); }
+    }
+    console.log(`[Foto→Documento] ${avisoEnviado ? "✅" : "⚠️"} Aviso de simulação (${tiposTexto}) de ${from}`);
+
+    if (!(await temSimulacaoPendente(from, 15))) {
+      await salvarSimulacaoCredito(from, {
+        nome: estado.nome || "(ver foto do documento)", cpf: estado.cpf || null, nascimento: estado.nascimento || null,
+        veiculo, entrada, temCnh
+      });
+    }
+    atualizarEstagio(from, "negociacao", veiculo).catch(() => {});
+  }
+
+  const notaSistema = `[Sistema: o cliente mandou foto de documento (${tiposTexto}) para a simulação de crédito. Esses são os dados da simulação: NÃO peça nome, CPF ou data de nascimento de novo. O consultor já foi avisado e a simulação está PENDENTE até o resultado real da financeira.${outrasAnalises.length ? ` Também mandou outra(s) foto(s): ${outrasAnalises.join(" | ")} (observação preliminar automática, não é laudo).` : ""}]`;
+  conversas[from].push({ role: "user", content: notaSistema });
+  await salvarMensagem(from, "sistema", notaSistema);
+
+  // Pergunta a entrada se ainda nao sabemos; a resposta vai pro Augusto (etapa entrada_documento).
+  delete coletaCredito[from];
+  if (!entrada) {
+    coletaCredito[from] = { etapa: "entrada_documento", veiculo, documento: tiposTexto };
+    await salvarColetaCreditoPendente(from, coletaCredito[from]);
+  } else {
+    await limparColetaCreditoPendente(from);
+  }
+
+  // Consultor respondeu esse cliente ha pouco: so avisa, sem resposta automatica.
+  try {
+    const { data } = await supabase.from("clientes").select("intervencao_manual_em").eq("telefone", from).limit(1);
+    const intervencaoEm = data?.[0]?.intervencao_manual_em;
+    if (intervencaoEm && (Date.now() - new Date(intervencaoEm).getTime()) < JANELA_INTERVENCAO_MANUAL_MS) {
+      console.log(`[Foto→Documento] Resposta automática pausada para ${from} (consultor interveio recentemente)`);
+      return;
+    }
+  } catch (e) { /* segue */ }
+  if (jaAvisouAgora) return; // segunda leva (ex: verso) nao repete a resposta
+
+  const msg = entrada
+    ? `Recebi a foto do documento, obrigada! 😊 Já encaminhei pra nossa equipe fazer a simulação${veiculo ? ` do ${veiculo}` : ""} nas financeiras. Assim que sair o resultado, te aviso por aqui!`
+    : `Recebi a foto do documento, obrigada! 😊 Já encaminhei pra nossa equipe fazer a simulação${veiculo ? ` do ${veiculo}` : ""} nas financeiras. Só me confirma: vocês pretendem dar algum valor de entrada? Se sim, quanto? (se não tiver entrada, é só dizer)`;
+  conversas[from].push({ role: "assistant", content: msg });
+  await enviarTexto(from, msg);
+  await salvarMensagem(from, "sara", msg);
+}
+
 async function analisarImagem(mediaId, caption, from) {
   try {
     const mediaRes = await axios.get(`https://graph.facebook.com/v25.0/${mediaId}`, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } });
     const imageRes = await axios.get(mediaRes.data.url, { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }, responseType: "arraybuffer" });
     const base64Image = Buffer.from(imageRes.data).toString("base64");
+    const mimeImagem = mediaRes.data.mime_type || "image/jpeg";
+    // 2026-12-13: antes toda foto ia direto pro "avaliador de veiculos". Quando o cliente
+    // mandava foto da CNH/RG pra simulacao de credito (caso do EcoSport, 09/12), a Clara
+    // tratava como foto de carro, nao avisava a simulacao e pedia o nome de novo.
+    // Agora a mesma chamada primeiro CLASSIFICA a imagem (documento x veiculo x outro).
+    // Privacidade: o modelo NUNCA transcreve dados do documento (nome, numeros, datas).
     const res = await axios.post("https://api.anthropic.com/v1/messages",
-      { model: "claude-haiku-4-5", max_tokens: 200, messages: [{ role: "user", content: [
-        { type: "image", source: { type: "base64", media_type: mediaRes.data.mime_type || "image/jpeg", data: base64Image } },
-        { type: "text", text: `Avaliador de veículos. Com base SOMENTE nesta foto, descreva em até 2 linhas uma IMPRESSÃO PRELIMINAR (não um laudo confirmado): estado geral aparente, pontos positivos e pontos de atenção. Use linguagem de possibilidade ("parece", "pode ser", "aparenta", "dá pra notar algo que pode ser") e NUNCA afirme categoricamente um defeito, dano ou estado do veículo como fato — a palavra final é sempre do consultor humano, presencialmente. ${caption ? `Contexto: ${caption}` : ""}` }
+      { model: "claude-haiku-4-5", max_tokens: 300, messages: [{ role: "user", content: [
+        { type: "image", source: { type: "base64", media_type: mimeImagem, data: base64Image } },
+        { type: "text", text: `Voce analisa fotos que clientes mandam no WhatsApp de uma revenda de carros.
+1) Classifique a imagem:
+- "documento": documento pessoal (CNH/carteira de motorista, RG/carteira de identidade, cartao do CPF, comprovante de residencia ou de renda/holerite), foto inteira ou parcial, frente ou verso, papel ou digital.
+- "veiculo": foto de um carro/moto ou parte dele (painel, interior, motor, pneus, lataria) ou documento do VEICULO (CRLV).
+- "outro": qualquer outra coisa (print de anuncio, conversa, paisagem etc.).
+2) Se for "documento": diga so o tipo (CNH, RG, CPF, COMPROVANTE ou OUTRO). NUNCA escreva nome, numeros, datas, endereco ou qualquer dado que aparece no documento.
+3) Se for "veiculo" ou "outro": em "analise", descreva em ate 2 linhas uma IMPRESSAO PRELIMINAR (nao um laudo confirmado): estado geral aparente, pontos positivos e pontos de atencao. Use linguagem de possibilidade ("parece", "pode ser", "aparenta") e NUNCA afirme categoricamente um defeito, dano ou estado do veiculo como fato - a palavra final e sempre do consultor humano, presencialmente.
+${caption ? `Legenda do cliente: ${caption}\n` : ""}Responda SOMENTE com JSON, sem mais nada: {"tipo":"documento|veiculo|outro","documento":"CNH|RG|CPF|COMPROVANTE|OUTRO|","analise":"..."}` }
       ]}] },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
-    const analise = extrairTextoClaude(res.data);
-    if (!analise) {
+    const textoResposta = extrairTextoClaude(res.data);
+    if (!textoResposta) {
       console.error(`[Anthropic] analisarImagem sem texto valido (media ${mediaId})`);
       return null;
     }
+    const classificacao = interpretarClassificacaoImagem(textoResposta);
 
-    if (from) notificarFotoComAnalise(from, imageRes.data, mediaRes.data.mime_type || "image/jpeg", analise, caption).catch(() => {});
+    if (classificacao.tipo === "documento") {
+      console.log(`[Foto→Documento] Foto de documento (${classificacao.documento}) recebida de ${from || "desconhecido"}`);
+      return { tipo: "documento", documento: classificacao.documento, imagem: imageRes.data, mimeType: mimeImagem, caption };
+    }
 
-    return analise;
+    const analise = classificacao.analise;
+    if (!analise) return null;
+    if (from) notificarFotoComAnalise(from, imageRes.data, mimeImagem, analise, caption).catch(() => {});
+
+    return { tipo: classificacao.tipo, analise };
   } catch (e) {
     if (e.response) {
       await notificarFalhaApiClaude(e, `Análise de imagem (${from || "desconhecido"})`);
@@ -2799,11 +2974,39 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
       return;
     }
 
+    // 2026-12-13: depois da foto do documento a Clara pergunta a entrada; a resposta vai
+    // direto pro Augusto (a simulacao ja foi avisada junto com a foto).
+    if (estado.etapa === "entrada_documento") {
+      const t = text.toLowerCase().trim();
+      const temValor = /\d/.test(t);
+      const semEntrada = !temValor && !/\bsei\b|\?/.test(t) && /(sem entrada|\bn[aã]o\b|nenhuma|zero|^n$)/.test(t);
+      delete coletaCredito[from];
+      await limparColetaCreditoPendente(from);
+      if ((temValor && !t.includes("?")) || semEntrada) {
+        const entradaValor = semEntrada ? "Sem entrada" : text.trim().substring(0, 80);
+        try {
+          await supabase.from("simulacoes_credito").update({ entrada: entradaValor }).eq("telefone", from).eq("status", "pendente");
+        } catch (e) { console.error("[Crédito] Erro ao salvar entrada:", e.message); }
+        const avisoEntrada = `💰 *Entrada informada (simulação com documento)*\nCliente: ${formatarTelefone(from)}\n${estado.veiculo ? `Veículo: *${estado.veiculo}*\n` : ""}Entrada: *${entradaValor}*\n\nResponda: SIMULACAO ${from} [resultado]`;
+        try { await enviarTexto(NUMERO_AUGUSTO, avisoEntrada); }
+        catch (e) {
+          console.error("[Crédito] Erro ao avisar entrada:", e.message);
+          if (e.response?.data?.error?.code === 131047) await entregarAvisoForaDaJanela(avisoEntrada);
+        }
+        const msg = "Anotado! 😊 Já passei pra nossa equipe junto com o documento. Assim que sair o resultado da simulação, te aviso por aqui!";
+        conversas[from].push({ role: "assistant", content: msg });
+        await enviarTexto(from, msg);
+        await salvarMensagem(from, "sara", msg);
+        return;
+      }
+      // Nao pareceu resposta sobre entrada: segue pra resposta normal, sem prender o cliente.
+    }
+
     const cpfNaMensagem = validarCPF(text);
     const dataNaMensagem = extrairDataNascimento(text);
     const nomeNaMensagem = text.replace(/\b\d{3}\.?\d{3}\.?\d{3}-?\d{2}\b/g, "").replace(/\b\d{2}\/\d{2}\/\d{4}\b/g, "").replace(/CEP[:\s]*/gi, "").trim();
     const palavrasNome = nomeNaMensagem.split(/\s+/).filter(p => p.length > 1);
-    if (cpfNaMensagem && dataNaMensagem && palavrasNome.length >= 2) {
+    if (estado.etapa !== "entrada_documento" && cpfNaMensagem && dataNaMensagem && palavrasNome.length >= 2) {
       estado.nome = palavrasNome.join(" ");
       estado.cpf = cpfNaMensagem;
       estado.nascimento = dataNaMensagem;
@@ -3097,7 +3300,9 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     conversas[from].push({ role: "user", content: `[Sistema: a confirmação de envio de fotos já foi feita automaticamente na mensagem anterior. NÃO mencione fotos de novo nem repita essa confirmação. Responda apenas a outra parte da mensagem do cliente (financiamento, troca, preço, ou o que mais ele perguntou).]` });
   }
 
-  if (!coletaCredito[from] && !clientePedindoFotos && detectarInteresseFinanciamento(text, conversas[from])) {
+  // 2026-12-13: com simulacao ja pendente (ex: cliente mandou foto do documento), nao
+  // recomeca a coleta pedindo nome/CPF de novo; a IA responde que esta aguardando o resultado.
+  if (!coletaCredito[from] && !clientePedindoFotos && detectarInteresseFinanciamento(text, conversas[from]) && !(await temSimulacaoPendente(from, 15))) {
     const veiculoParaFinanciar = encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
     coletaCredito[from] = veiculoParaFinanciar
       ? { etapa: "nome", veiculo: `${limparTexto(veiculoParaFinanciar.modelo)} ${veiculoParaFinanciar.ano || ""}`.trim() }
@@ -3270,9 +3475,20 @@ function agendarFechamentoGrupoFotos(from, caption) {
       agendarFechamentoGrupoFotos(from, caption);
       return;
     }
-    const analises = [...g.analises];
+    const resultados = [...g.analises];
     delete filaFotos[from];
-    if (analises.length > 0) await processarFotosAgrupadas(from, analises);
+    const documentos = resultados.filter(r => r && r.tipo === "documento");
+    const analises = resultados.filter(r => r && r.tipo !== "documento").map(r => r.analise).filter(Boolean);
+    if (documentos.length > 0 && !ehConsultor(from)) {
+      // Foto de CNH/RG/CPF = dados da simulacao de credito (2026-12-13). Passa pela mesma
+      // fila do cliente pra nao atropelar uma resposta em andamento.
+      const anterior = filaProcessamento[from] || Promise.resolve();
+      const atual = anterior.catch(() => {}).then(() => processarDocumentosSimulacao(from, documentos, analises))
+        .catch(e => console.error(`[Foto→Documento] Erro ao processar documento de ${from}:`, e.message));
+      filaProcessamento[from] = atual;
+      await atual;
+    }
+    else if (analises.length > 0) await processarFotosAgrupadas(from, analises);
     else await processarMensagemNaFila(from, `[Cliente enviou foto${caption ? `: ${caption}` : ""}]`);
   }, 3000);
 }
