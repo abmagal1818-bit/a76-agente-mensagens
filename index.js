@@ -4848,16 +4848,37 @@ app.listen(PORT, "0.0.0.0", () => console.log("Servidor na porta " + PORT));
 
 
 
-// Ao iniciar, registra no log se a Meta já aprovou o modelo de aviso (só leitura).
+// Modelos da Clara na Meta: ao iniciar, cadastra os que faltam (textos aprovados
+// pelo Augusto em 13/12/2026) e registra no log o status de cada um.
 const WABA_ID = process.env.WABA_ID || "2991682401204686";
+const MODELOS_CLARA = [
+  { name: TEMPLATE_AVISO_AUGUSTO, category: "UTILITY",
+    text: "🔔 Aviso da Clara, A76 Motors:\n\n{{1}}\n\nVeja os detalhes no painel da Clara.",
+    exemplo: "🆕 Novo cliente | Número: +55 51 99999-0000 | \"Olá, quero saber do Onix 2020\" | Veja no painel" },
+  { name: TEMPLATE_FOLLOWUP, category: "MARKETING",
+    text: "Oi! Aqui é a Clara, da A76 Motors 🚗 Passando para saber se você ainda tem interesse em {{1}}. Posso te mandar fotos, valores ou simular um financiamento. É só responder esta mensagem.",
+    exemplo: "Onix 2020" },
+  { name: "boas_vindas_lead", category: "UTILITY",
+    text: "Olá! Aqui é a Clara, da A76 Motors. Vimos seu interesse em {{1}} e estou à disposição para te ajudar. Quer receber fotos e mais detalhes? É só responder aqui 🚗",
+    exemplo: "Onix 2020" },
+];
 setTimeout(async () => {
+  const G = `https://graph.facebook.com/v25.0/${WABA_ID}/message_templates`;
+  const auth = { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } };
   try {
-    const r = await axios.get(`https://graph.facebook.com/v25.0/${WABA_ID}/message_templates`, {
-      params: { name: TEMPLATE_AVISO_AUGUSTO, fields: "name,status,language,rejected_reason" },
-      headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }
-    });
-    console.log("[ModeloAviso] status na Meta:", JSON.stringify(r.data?.data || []));
+    const r = await axios.get(G, { ...auth, params: { fields: "name,status,language,category,rejected_reason", limit: 100 } });
+    const existentes = r.data?.data || [];
+    for (const m of MODELOS_CLARA) {
+      if (existentes.some(t => t.name === m.name && t.language === "pt_BR")) continue;
+      const c = await axios.post(G, {
+        name: m.name, language: "pt_BR", category: m.category,
+        components: [{ type: "BODY", text: m.text, example: { body_text: [[m.exemplo]] } }]
+      }, auth).catch(e => ({ erro: JSON.stringify(e.response?.data?.error || e.message) }));
+      console.log(`[ModeloClara] cadastro ${m.name}:`, JSON.stringify(c.data || c));
+    }
+    const r2 = await axios.get(G, { ...auth, params: { fields: "name,status,language,category,rejected_reason", limit: 100 } });
+    console.log("[ModeloClara] status na Meta:", JSON.stringify(r2.data?.data || []));
   } catch (e) {
-    console.log("[ModeloAviso] não consegui ler o status:", e.response?.data?.error?.message || e.message);
+    console.log("[ModeloClara] erro:", e.response?.data?.error?.message || e.message);
   }
 }, 5000);
