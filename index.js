@@ -3490,13 +3490,6 @@ app.post("/webhook", async (req, res) => {
     console.error(`[Webhook] Rate limit IP excedido: ${ip}`);
     return res.sendStatus(429);
   }
-  try {
-    if (req.body?.object === "whatsapp_business_account" && req.body?.entry?.[0]?.id && !diagWabaVisto) {
-      diagWabaVisto = String(req.body.entry[0].id);
-      console.log("[DiagMeta] WABA da Clara pelo webhook:", diagWabaVisto);
-      diagnosticoModelosMeta(diagWabaVisto);
-    }
-  } catch (_) {}
 
   const telMsg = req.body?.entry?.[0]?.changes?.[0]?.value?.messages?.[0]?.from;
   if (telMsg) {
@@ -4586,69 +4579,16 @@ app.listen(PORT, "0.0.0.0", () => console.log("Servidor na porta " + PORT));
 
 
 
-// ── Diagnóstico temporário: o token da Clara consegue cadastrar modelos na Meta? ──
-// Loga só ids, nomes e permissões (nunca o token). Se tiver permissão e o modelo
-// de aviso ainda não existir, cadastra o aviso_consultor_clara (Utilidade, pt_BR).
-let diagWabaVisto = null;
-async function diagnosticoModelosMeta(wabaExtra) {
-  const G = "https://graph.facebook.com/v25.0";
-  const auth = { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } };
-  const log = (...a) => console.log("[DiagMeta]", ...a);
+// Ao iniciar, registra no log se a Meta já aprovou o modelo de aviso (só leitura).
+const WABA_ID = process.env.WABA_ID || "2991682401204686";
+setTimeout(async () => {
   try {
-    const me = await axios.get(`${G}/me?fields=id,name`, auth).catch(e => ({ erro: e.response?.data?.error?.message }));
-    log("me:", JSON.stringify(me.data || me));
-    const tel = await axios.get(`${G}/${PHONE_NUMBER_ID}?fields=id,display_phone_number,verified_name`, auth).catch(e => ({ erro: e.response?.data?.error?.message }));
-    log("telefone:", JSON.stringify(tel.data || tel));
-    let wabas = [];
-    let escopos = [];
-    try {
-      const dbg = await axios.get(`${G}/debug_token`, { params: { input_token: WHATSAPP_TOKEN, access_token: WHATSAPP_TOKEN } });
-      const d = dbg.data?.data || {};
-      escopos = d.scopes || [];
-      log("tipo:", d.type, "| app:", d.application, "| expira:", d.expires_at, "| escopos:", escopos.join(","));
-      for (const g of d.granular_scopes || []) {
-        log("escopo granular:", g.scope, "->", (g.target_ids || []).join(","));
-        if (g.scope === "whatsapp_business_management") wabas.push(...(g.target_ids || []));
-      }
-    } catch (e) { log("debug_token falhou:", e.response?.data?.error?.message); }
-    const ass = await axios.get(`${G}/me/assigned_whatsapp_business_accounts?fields=id,name`, auth).catch(e => ({ erro: e.response?.data?.error?.message }));
-    log("contas atribuídas:", JSON.stringify(ass.data || ass));
-    for (const w of ass.data?.data || []) if (!wabas.includes(w.id)) wabas.push(w.id);
-    const negs = await axios.get(`${G}/me/businesses?fields=id,name`, auth).catch(e => ({ erro: e.response?.data?.error?.message }));
-    log("empresas:", JSON.stringify(negs.data || negs));
-    for (const b of negs.data?.data || []) {
-      for (const ed of ["owned_whatsapp_business_accounts", "client_whatsapp_business_accounts"]) {
-        const r = await axios.get(`${G}/${b.id}/${ed}?fields=id,name`, auth).catch(e => ({ erro: e.response?.data?.error?.message }));
-        log("empresa", b.id, ed, JSON.stringify(r.data || r));
-        for (const w of r.data?.data || []) if (!wabas.includes(w.id)) wabas.push(w.id);
-      }
-    }
-    if (wabaExtra && !wabas.includes(wabaExtra)) wabas.push(wabaExtra);
-    log("WABAs para testar:", wabas.join(",") || "nenhuma");
-    if (!escopos.includes("whatsapp_business_management")) { log("SEM whatsapp_business_management: não dá para cadastrar modelo com este token."); return; }
-    for (const waba of wabas) {
-      const tpls = await axios.get(`${G}/${waba}/message_templates?fields=name,status,language,category&limit=100`, auth).catch(e => ({ erro: e.response?.data?.error?.message }));
-      if (tpls.erro) { log("WABA", waba, "modelos: erro", tpls.erro); continue; }
-      const lista = tpls.data?.data || [];
-      log("WABA", waba, "modelos:", JSON.stringify(lista));
-      const nums = await axios.get(`${G}/${waba}/phone_numbers?fields=id,display_phone_number`, auth).catch(() => null);
-      const temONumero = (nums?.data?.data || []).some(n => n.id === String(PHONE_NUMBER_ID));
-      log("WABA", waba, "tem o número da Clara:", temONumero);
-      if (!temONumero) continue;
-      if (lista.some(t => t.name === TEMPLATE_AVISO_AUGUSTO)) { log("Modelo", TEMPLATE_AVISO_AUGUSTO, "já existe."); return; }
-      const criar = await axios.post(`${G}/${waba}/message_templates`, {
-        name: TEMPLATE_AVISO_AUGUSTO,
-        language: "pt_BR",
-        category: "UTILITY",
-        components: [{
-          type: "BODY",
-          text: "🔔 Aviso da Clara, A76 Motors:\n\n{{1}}\n\nVeja os detalhes no painel da Clara.",
-          example: { body_text: [["🆕 Novo cliente | Número: +55 51 99999-0000 | \"Olá, quero saber do Onix 2020\" | Veja no painel"]] }
-        }]
-      }, auth).catch(e => ({ erro: JSON.stringify(e.response?.data?.error || e.message) }));
-      log("Cadastro do modelo:", JSON.stringify(criar.data || criar));
-      return;
-    }
-  } catch (e) { log("erro geral:", e.message); }
-}
-setTimeout(diagnosticoModelosMeta, 5000);
+    const r = await axios.get(`https://graph.facebook.com/v25.0/${WABA_ID}/message_templates`, {
+      params: { name: TEMPLATE_AVISO_AUGUSTO, fields: "name,status,language,rejected_reason" },
+      headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` }
+    });
+    console.log("[ModeloAviso] status na Meta:", JSON.stringify(r.data?.data || []));
+  } catch (e) {
+    console.log("[ModeloAviso] não consegui ler o status:", e.response?.data?.error?.message || e.message);
+  }
+}, 5000);
