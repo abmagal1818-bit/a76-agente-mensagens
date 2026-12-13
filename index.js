@@ -103,6 +103,96 @@ async function enviarTexto(telefone, texto) {
   return data?.messages?.[0]?.id || null;
 }
 
+// ===== Avisos para o Augusto fora da janela de 24h (2026-12-13) =====
+// Problema: o Augusto quase nunca escreve para o numero da Clara, entao a janela de 24h
+// do WhatsApp fica fechada e todo aviso em texto livre (novo cliente, follow-up, foto...)
+// falha depois, de forma assincrona, com erro 131047. Agora:
+// 1) todo envio em texto/imagem para o NUMERO_AUGUSTO fica guardado por wamid (interceptor);
+// 2) quando o webhook de status avisa 131047 para esse wamid, o mesmo texto e reenviado
+//    como mensagem modelo aprovada (TEMPLATE_AVISO_NAME), que a Meta entrega a qualquer hora;
+// 3) se o modelo ainda nao existir/aprovado, o alerta pendente guarda o TEXTO do aviso
+//    (antes guardava so o wamid, que nao dizia nada).
+const TEMPLATE_AVISO_AUGUSTO = process.env.TEMPLATE_AVISO_NAME || "aviso_consultor_clara";
+const avisosAugustoPorWamid = new Map();
+
+function numeroSemNonoDigito(tel) {
+  let d = String(tel || "").replace(/\D/g, "");
+  if (d.startsWith("55") && d.length === 13 && d[4] === "9") d = d.slice(0, 4) + d.slice(5);
+  return d;
+}
+function ehMesmoNumero(a, b) {
+  const x = numeroSemNonoDigito(a), y = numeroSemNonoDigito(b);
+  return !!x && x === y;
+}
+function formatarTelefone(tel) {
+  const n = String(tel || "").replace(/\D/g, "");
+  return n.length >= 12 ? `+${n.slice(0,2)} (${n.slice(2,4)}) ${n.slice(4, n.length - 4)}-${n.slice(-4)}` : (tel || "desconhecido");
+}
+
+axios.interceptors.response.use((resp) => {
+  try {
+    const url = resp?.config?.url || "";
+    if (url.includes("graph.facebook.com") && /\/messages$/.test(url)) {
+      const corpo = typeof resp.config.data === "string" ? JSON.parse(resp.config.data) : resp.config.data;
+      if (corpo && corpo.type !== "template" && ehMesmoNumero(corpo.to, NUMERO_AUGUSTO)) {
+        const texto = corpo.text?.body || corpo.image?.caption || corpo.document?.caption || corpo.video?.caption || "";
+        const wamid = resp.data?.messages?.[0]?.id;
+        if (wamid && texto) {
+          avisosAugustoPorWamid.set(wamid, { texto, temImagem: !!corpo.image });
+          setTimeout(() => avisosAugustoPorWamid.delete(wamid), 60 * 60 * 1000);
+        }
+      }
+    }
+  } catch (_) { /* nunca quebrar o envio por causa do registro */ }
+  return resp;
+});
+
+function textoParaParametroModelo(texto) {
+  // A Meta nao aceita quebra de linha, tab ou 4+ espacos seguidos dentro de um parametro.
+  return String(texto)
+    .replace(/[\r\n\t]+/g, " | ")
+    .replace(/ {4,}/g, "   ")
+    .replace(/( \| ){2,}/g, " | ")
+    .replace(/^\s*\|\s*|\s*\|\s*$/g, "")
+    .trim()
+    .slice(0, 900);
+}
+
+async function enviarAvisoAugustoPorModelo(texto, temImagem = false) {
+  const param = textoParaParametroModelo(temImagem ? `${texto} (foto no painel)` : texto);
+  const resp = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+    {
+      messaging_product: "whatsapp",
+      to: NUMERO_AUGUSTO,
+      type: "template",
+      template: {
+        name: TEMPLATE_AVISO_AUGUSTO,
+        language: { code: "pt_BR" },
+        components: [{ type: "body", parameters: [{ type: "text", text: param }] }]
+      }
+    },
+    { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
+  );
+  return resp.data?.messages?.[0]?.id || null;
+}
+
+// Tenta entregar pelo modelo; se nao der, guarda o texto como alerta pendente no painel.
+async function entregarAvisoForaDaJanela(texto, temImagem = false) {
+  try {
+    const wamid = await enviarAvisoAugustoPorModelo(texto, temImagem);
+    console.log(`[AvisoModelo] ✅ Aviso reenviado como modelo "${TEMPLATE_AVISO_AUGUSTO}" (${wamid})`);
+    return true;
+  } catch (e) {
+    console.error(`[AvisoModelo] ❌ Modelo "${TEMPLATE_AVISO_AUGUSTO}" falhou:`, e.response?.data ? JSON.stringify(e.response.data) : e.message);
+    try {
+      await supabase.from("alertas_pendentes").insert({
+        texto: `⚠️ Aviso que não chegou no seu WhatsApp (janela de 24h fechada e modelo de aviso ainda não aprovado):\n\n${texto}`
+      });
+    } catch (e2) { console.error("[AvisoModelo] Erro ao salvar alerta pendente:", e2.message); }
+    return false;
+  }
+}
+
 async function testarSupabase() {
   try {
     const { error } = await supabase.from("mensagens").select("count").limit(1);
@@ -1587,10 +1677,7 @@ async function notificarAugusto(from, texto, primeiraVez = false) {
     console.error(`[Notificação] Erro:`, e.message);
     const codigoMeta = e.response?.data?.error?.code;
     if (codigoMeta === 131047) {
-      try {
-        await supabase.from("alertas_pendentes").insert({ texto: mensagem });
-        console.log(`[Notificação] ⚠️ Alerta salvo como pendente (janela 24h fechada): ${formatado}`);
-      } catch (e2) { console.error("[Notificação] Erro ao salvar alerta pendente:", e2.message); }
+      await entregarAvisoForaDaJanela(mensagem);
     }
   }
 }
@@ -3467,12 +3554,26 @@ app.post("/webhook", async (req, res) => {
         // pendente (mesma tabela/mecanismo ja usado nas falhas sincronas), pra aparecer no
         // painel em vez de sumir silenciosamente.
         if (statusEvent.errors.some(e => e.code === 131047)) {
-          try {
-            await supabase.from("alertas_pendentes").insert({
-              texto: `⚠️ Uma notificação não foi entregue (janela de 24h do WhatsApp fechada - erro 131047). wamid: ${wamid}. Se for um alerta pra você (novo cliente, foto, pedido de fotos extras etc.), mande qualquer mensagem pro número da Clara pra reabrir a janela, e reveja as conversas recentes no painel pra não perder nada.`
-            });
-          } catch (e) {
-            console.error("[StatusEntrega] Erro ao salvar alerta pendente de falha 131047:", e.message);
+          // 2026-12-13: separa aviso pro Augusto (reenvia como modelo) de mensagem pra cliente.
+          const destinatario = statusEvent.recipient_id || "";
+          if (ehMesmoNumero(destinatario, NUMERO_AUGUSTO)) {
+            const original = avisosAugustoPorWamid.get(wamid);
+            avisosAugustoPorWamid.delete(wamid);
+            if (original) {
+              await entregarAvisoForaDaJanela(original.texto, original.temImagem);
+            } else {
+              try {
+                await supabase.from("alertas_pendentes").insert({
+                  texto: `⚠️ Um aviso da ${NOME_IA} não chegou no seu WhatsApp (janela de 24h fechada - erro 131047), e o texto dele não ficou guardado (o servidor reiniciou). Confira as conversas recentes no painel.`
+                });
+              } catch (e) { console.error("[StatusEntrega] Erro ao salvar alerta pendente:", e.message); }
+            }
+          } else {
+            try {
+              await supabase.from("alertas_pendentes").insert({
+                texto: `📵 Mensagem para o cliente ${formatarTelefone(destinatario)} não foi entregue: fazia mais de 24h que ele não escrevia (erro 131047). Só um modelo aprovado pela Meta chega nesse caso.`
+              });
+            } catch (e) { console.error("[StatusEntrega] Erro ao salvar alerta de cliente:", e.message); }
           }
         }
       }
