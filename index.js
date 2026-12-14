@@ -114,6 +114,7 @@ async function enviarTexto(telefone, texto) {
 //    (antes guardava so o wamid, que nao dizia nada).
 const TEMPLATE_AVISO_AUGUSTO = process.env.TEMPLATE_AVISO_NAME || "aviso_consultor_clara";
 const avisosAugustoPorWamid = new Map();
+const avisosModeloPorWamid = new Map(); // avisos enviados por modelo, para o caso de a Meta recusar depois
 
 function numeroSemNonoDigito(tel) {
   let d = String(tel || "").replace(/\D/g, "");
@@ -181,6 +182,13 @@ async function entregarAvisoForaDaJanela(texto, temImagem = false) {
   try {
     const wamid = await enviarAvisoAugustoPorModelo(texto, temImagem);
     console.log(`[AvisoModelo] ✅ Aviso reenviado como modelo "${TEMPLATE_AVISO_AUGUSTO}" (${wamid})`);
+    // 2026-12-14: guarda o texto tambem para o envio por modelo. A Meta pode recusar o
+    // modelo depois, de forma assincrona (erro 131049, limite de mensagens de Marketing
+    // por pessoa). Sem isso o aviso sumia sem deixar rastro no painel.
+    if (wamid) {
+      avisosModeloPorWamid.set(wamid, { texto, temImagem });
+      setTimeout(() => avisosModeloPorWamid.delete(wamid), 60 * 60 * 1000);
+    }
     return true;
   } catch (e) {
     console.error(`[AvisoModelo] ❌ Modelo "${TEMPLATE_AVISO_AUGUSTO}" falhou:`, e.response?.data ? JSON.stringify(e.response.data) : e.message);
@@ -3848,7 +3856,22 @@ app.post("/webhook", async (req, res) => {
         // no CRM. Agora, qualquer falha de entrega com erro 131047 tambem vira um alerta
         // pendente (mesma tabela/mecanismo ja usado nas falhas sincronas), pra aparecer no
         // painel em vez de sumir silenciosamente.
-        if (statusEvent.errors.some(e => e.code === 131047)) {
+        // 2026-12-14: aviso enviado por modelo e recusado pela Meta (131049 = limite de
+        // mensagens de Marketing por pessoa, ou qualquer outra falha do modelo). O texto vai
+        // para o painel, para nao se perder.
+        const avisoModelo = avisosModeloPorWamid.get(wamid);
+        if (avisoModelo) {
+          avisosModeloPorWamid.delete(wamid);
+          const codigos = statusEvent.errors.map(e => e.code).join(", ");
+          const motivo = statusEvent.errors.some(e => e.code === 131049)
+            ? "a Meta segurou o modelo de aviso (limite de mensagens de Marketing, erro 131049)"
+            : `a Meta recusou o modelo de aviso (erro ${codigos})`;
+          try {
+            await supabase.from("alertas_pendentes").insert({
+              texto: `⚠️ Aviso que não chegou no seu WhatsApp: ${motivo}. Mande PENDENCIAS para o número da ${NOME_IA} e os próximos avisos chegam normais por 24h.\n\n${avisoModelo.texto}`
+            });
+          } catch (e) { console.error("[StatusEntrega] Erro ao salvar aviso recusado:", e.message); }
+        } else if (statusEvent.errors.some(e => e.code === 131047)) {
           // 2026-12-13: separa aviso pro Augusto (reenvia como modelo) de mensagem pra cliente.
           const destinatario = statusEvent.recipient_id || "";
           if (ehMesmoNumero(destinatario, NUMERO_AUGUSTO)) {
