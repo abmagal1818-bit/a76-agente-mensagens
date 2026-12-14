@@ -1917,30 +1917,56 @@ async function buscarEstoqueInstagram() {
   } catch (e) { console.error("[Instagram] Erro:", e.message); return []; }
 }
 
+const CAMPOS_VEICULO_ESTOQUE = "id, marca, modelo, versao, ano_fabricacao, ano_modelo, km, preco, descricao, fotos, cambio, combustivel, cor";
+
+function mapearVeiculoSupabase(v) {
+  return {
+    id: v.id,
+    modelo: `${v.marca || ""} ${v.modelo || ""} ${v.versao || ""}`.trim(),
+    marca: v.marca || "",
+    modeloBase: v.modelo || "",
+    versaoTexto: v.versao || "",
+    ano: v.ano_modelo || v.ano_fabricacao,
+    km: v.km,
+    preco: v.preco,
+    descricao: v.descricao || "",
+    fotos: Array.isArray(v.fotos) ? v.fotos : [],
+    cambio: v.cambio,
+    combustivel: v.combustivel,
+    cor: v.cor
+  };
+}
+
+// O estoque em memoria so e recarregado a cada 30 min. Quando o consultor troca as
+// fotos no painel e manda pelo CRM logo depois, a lista em memoria ainda e a antiga
+// (caso Volvo XC60 Polestar, 14/12: painel com 33 fotos, CRM mandou 1). Antes de
+// enviar, busca o carro direto no banco e atualiza a copia em memoria.
+async function buscarVeiculoAtualizado(id) {
+  if (!/^[0-9a-f-]{36}$/i.test(String(id || ""))) return null;
+  try {
+    const { data, error } = await supabase.from("veiculos").select(CAMPOS_VEICULO_ESTOQUE).eq("id", id).limit(1);
+    if (error) { console.error("[Estoque] Erro ao recarregar veículo:", error.message); return null; }
+    if (!data || !data.length) return null;
+    const atualizado = mapearVeiculoSupabase(data[0]);
+    const i = estoqueAtual.findIndex(v => String(v.id) === String(id));
+    if (i >= 0) estoqueAtual[i] = atualizado;
+    return atualizado;
+  } catch (e) {
+    console.error("[Estoque] Exceção ao recarregar veículo:", e.message);
+    return null;
+  }
+}
+
 async function sincronizarEstoque() {
   try {
     const { data: veiculosSupabase, error } = await supabase
       .from("veiculos")
-      .select("id, marca, modelo, versao, ano_fabricacao, ano_modelo, km, preco, descricao, fotos, cambio, combustivel, cor")
+      .select(CAMPOS_VEICULO_ESTOQUE)
       .eq("status", "disponivel")
       .order("criado_em", { ascending: false });
 
     if (!error && veiculosSupabase?.length > 0) {
-      estoqueAtual = veiculosSupabase.map(v => ({
-        id: v.id,
-        modelo: `${v.marca || ""} ${v.modelo || ""} ${v.versao || ""}`.trim(),
-        marca: v.marca || "",
-        modeloBase: v.modelo || "",
-        versaoTexto: v.versao || "",
-        ano: v.ano_modelo || v.ano_fabricacao,
-        km: v.km,
-        preco: v.preco,
-        descricao: v.descricao || "",
-        fotos: Array.isArray(v.fotos) ? v.fotos : [],
-        cambio: v.cambio,
-        combustivel: v.combustivel,
-        cor: v.cor
-      })).filter(v => v.modelo && v.preco);
+      estoqueAtual = veiculosSupabase.map(mapearVeiculoSupabase).filter(v => v.modelo && v.preco);
 
       ultimaAtualizacao = new Date().toLocaleString("pt-BR");
       console.log(`[Estoque] ✅ ${estoqueAtual.length} veículos do Supabase | ${ultimaAtualizacao}`);
@@ -2422,8 +2448,11 @@ async function carregarVeiculoAtualPersistido(telefone) {
   } catch (e) { return null; }
 }
 
-async function enviarFotosVeiculo(to, veiculo) {
-  const fotos = (veiculo.fotos || []).slice(0, 10);
+// limite: a Clara (envio automatico na conversa) manda no maximo 10. O consultor,
+// pelo CRM, manda todas as fotos que estao no painel (limite = null).
+async function enviarFotosVeiculo(to, veiculo, limite = 10) {
+  const todas = veiculo.fotos || [];
+  const fotos = limite ? todas.slice(0, limite) : todas.slice();
   if (!fotos.length) return false;
   let sucessos = 0;
   const fotosEnviadas = [];
@@ -4484,10 +4513,12 @@ app.post("/painel/enviar-fotos", async (req, res) => {
   const { tel, modelo_id } = req.body;
   if (!tel || !modelo_id) return res.redirect("/painel/lista");
 
-  const veiculo = estoqueAtual.find(v => {
+  const veiculoCache = estoqueAtual.find(v => {
     const idGerado = (v.id || limparTexto(v.modelo || '') + '_' + (v.ano || ''));
     return String(idGerado) === String(modelo_id);
   });
+  // Lista de fotos sempre fresca do banco (o painel pode ter mudado ha menos de 30 min).
+  const veiculo = (await buscarVeiculoAtualizado(modelo_id)) || veiculoCache;
 
   if (!veiculo) {
     console.log(`[Painel Fotos] Veículo ID "${modelo_id}" não encontrado`);
@@ -4499,7 +4530,7 @@ app.post("/painel/enviar-fotos", async (req, res) => {
   }
   try {
     console.log(`[Painel Fotos] Enviando ${veiculo.fotos.length} fotos do ${veiculo.modelo} para ${tel}`);
-    await enviarFotosVeiculo(tel, veiculo);
+    await enviarFotosVeiculo(tel, veiculo, null);
     if (!conversas[tel]) conversas[tel] = [];
     conversas[tel].push({ role: "user", content: `[Sistema: fotos enviadas do ${limparTexto(veiculo.modelo)} pelo consultor via painel]` });
     res.redirect("/painel/chat/" + tel);
