@@ -1416,7 +1416,7 @@ const NIVEL_MAXIMO_REATIVACAO = 3;
 // Janela em que a Sara fica em modo silencioso depois de um consultor intervir manualmente
 // numa conversa (via /painel/enviar, /painel/template ou /painel/intervencao), pra evitar
 // que a resposta automática contradiga ou atropele o que o humano já disse.
-const JANELA_INTERVENCAO_MANUAL_MS = 3 * 60 * 60 * 1000; // 3 horas
+const JANELA_INTERVENCAO_MANUAL_MS = 45 * 60 * 1000; // 45 minutos (Augusto, 14/12/2026; antes 3 horas)
 
 // Marca no Supabase (coluna `clientes.intervencao_manual_em`, timestamptz) o momento em que
 // um consultor humano respondeu manualmente a esse cliente. Se a coluna ainda não existir,
@@ -4473,6 +4473,9 @@ app.get("/painel/chat/:tel", async (req, res) => {
       '<img id="lightbox-img" style="max-width:92%;max-height:92%;border-radius:6px" onclick="event.stopPropagation()">' +
       '</div>' +
       '<script>' +
+      // Trava contra toque duplo: cada formulario da conversa so envia uma vez por carregamento
+      // (caso 14/12: "oi" saiu 3 vezes para o cliente). O botao mostra "Enviando...".
+      'document.querySelectorAll("form").forEach(function(f){ f.addEventListener("submit", function(e){ if (f.dataset.enviando) { e.preventDefault(); return; } f.dataset.enviando = "1"; f.querySelectorAll("button[type=submit]").forEach(function(b){ b.disabled = true; b.style.opacity = ".5"; b.textContent = "Enviando..."; }); }); });' +
       'function abrirFoto(src) { document.getElementById("lightbox-img").src = src; document.getElementById("lightbox").style.display = "flex"; }' +
       'function fecharFoto() { document.getElementById("lightbox").style.display = "none"; }' +
       'document.addEventListener("keydown", function(e) { if (e.key === "Escape") fecharFoto(); });' +
@@ -4577,10 +4580,20 @@ app.post("/painel/enviar-video", uploadMiddleware.single("video"), async (req, r
   }
 });
 
+// Segunda trava (no servidor): mesmo texto para o mesmo cliente em menos de 15 s e ignorado.
+const ultimosEnviosPainel = {};
 app.post("/painel/enviar", async (req, res) => {
   const { tel, texto } = req.body;
   console.log(`[Painel] Tentando enviar pra ${tel}: "${texto}"`);
   if (tel && texto) {
+    const chaveEnvio = `${tel}|${String(texto).trim()}`;
+    const agoraEnvio = Date.now();
+    if (ultimosEnviosPainel[chaveEnvio] && agoraEnvio - ultimosEnviosPainel[chaveEnvio] < 15000) {
+      console.log(`[Painel] ⚠️ Envio repetido ignorado pra ${tel} (mesmo texto há menos de 15 s)`);
+      return res.redirect("/painel/chat/" + tel);
+    }
+    ultimosEnviosPainel[chaveEnvio] = agoraEnvio;
+    for (const k of Object.keys(ultimosEnviosPainel)) if (agoraEnvio - ultimosEnviosPainel[k] > 60000) delete ultimosEnviosPainel[k];
     try {
       const resp = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
         { messaging_product: "whatsapp", to: tel, text: { body: texto } },
@@ -4593,6 +4606,7 @@ app.post("/painel/enviar", async (req, res) => {
       await salvarMensagem(tel, "intervencao", texto, wamid);
       await marcarIntervencaoManual(tel);
     } catch(e) {
+      delete ultimosEnviosPainel[chaveEnvio]; // falhou: deixa tentar de novo na hora
       console.error("[Painel] ❌ Erro enviar:", e.message);
       if (e.response) console.error("[Painel] Detalhe Meta:", JSON.stringify(e.response.data));
       const codigoMeta = e.response?.data?.error?.code;
