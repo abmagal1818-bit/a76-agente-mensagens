@@ -113,6 +113,11 @@ async function enviarTexto(telefone, texto) {
 // 3) se o modelo ainda nao existir/aprovado, o alerta pendente guarda o TEXTO do aviso
 //    (antes guardava so o wamid, que nao dizia nada).
 const TEMPLATE_AVISO_AUGUSTO = process.env.TEMPLATE_AVISO_NAME || "aviso_consultor_clara";
+// 2026-12-15: a Meta aprovou o aviso_consultor_clara como Marketing, que tem limite de
+// envios por pessoa (erro 131049). O modelo de Utilidade abaixo passa a ser usado sozinho
+// assim que a Meta aprovar ele como Utilidade; ate la, segue o aviso_consultor_clara.
+const TEMPLATE_AVISO_UTILIDADE = "atualizacao_atendimento_clara";
+let modeloAvisoAtivo = TEMPLATE_AVISO_AUGUSTO;
 const avisosAugustoPorWamid = new Map();
 const avisosModeloPorWamid = new Map(); // avisos enviados por modelo, para o caso de a Meta recusar depois
 
@@ -167,7 +172,7 @@ async function enviarAvisoAugustoPorModelo(texto, temImagem = false) {
       to: NUMERO_AUGUSTO,
       type: "template",
       template: {
-        name: TEMPLATE_AVISO_AUGUSTO,
+        name: modeloAvisoAtivo,
         language: { code: "pt_BR" },
         components: [{ type: "body", parameters: [{ type: "text", text: param }] }]
       }
@@ -181,7 +186,7 @@ async function enviarAvisoAugustoPorModelo(texto, temImagem = false) {
 async function entregarAvisoForaDaJanela(texto, temImagem = false) {
   try {
     const wamid = await enviarAvisoAugustoPorModelo(texto, temImagem);
-    console.log(`[AvisoModelo] ✅ Aviso reenviado como modelo "${TEMPLATE_AVISO_AUGUSTO}" (${wamid})`);
+    console.log(`[AvisoModelo] ✅ Aviso reenviado como modelo "${modeloAvisoAtivo}" (${wamid})`);
     // 2026-12-14: guarda o texto tambem para o envio por modelo. A Meta pode recusar o
     // modelo depois, de forma assincrona (erro 131049, limite de mensagens de Marketing
     // por pessoa). Sem isso o aviso sumia sem deixar rastro no painel.
@@ -4923,6 +4928,9 @@ const MODELOS_CLARA = [
   { name: TEMPLATE_AVISO_AUGUSTO, category: "UTILITY",
     text: "🔔 Aviso da Clara, A76 Motors:\n\n{{1}}\n\nVeja os detalhes no painel da Clara.",
     exemplo: "🆕 Novo cliente | Número: +55 51 99999-0000 | \"Olá, quero saber do Onix 2020\" | Veja no painel" },
+  { name: TEMPLATE_AVISO_UTILIDADE, category: "UTILITY",
+    text: "Atualização do atendimento da A76 Motors: {{1}}. Detalhes completos no painel da Clara.",
+    exemplo: "Cliente +55 51 99999-0000 pediu fotos do EcoSport 2015" },
   { name: TEMPLATE_FOLLOWUP, category: "MARKETING",
     text: "Oi! Aqui é a Clara, da A76 Motors 🚗 Passando para saber se você ainda tem interesse em {{1}}. Posso te mandar fotos, valores ou simular um financiamento. É só responder esta mensagem.",
     exemplo: "Onix 2020" },
@@ -4930,6 +4938,26 @@ const MODELOS_CLARA = [
     text: "Olá! Aqui é a Clara, da A76 Motors. Vimos seu interesse em {{1}} e estou à disposição para te ajudar. Quer receber fotos e mais detalhes? É só responder aqui 🚗",
     exemplo: "Onix 2020" },
 ];
+// Le o status dos modelos e escolhe o modelo de aviso: o de Utilidade, se a Meta ja
+// aprovou ele como Utilidade; senao, o aviso_consultor_clara.
+async function conferirModeloAvisoAtivo() {
+  try {
+    const r = await axios.get(`https://graph.facebook.com/v25.0/${WABA_ID}/message_templates`, {
+      headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` },
+      params: { fields: "name,status,language,category,rejected_reason", limit: 100 }
+    });
+    const lista = r.data?.data || [];
+    console.log("[ModeloClara] status na Meta:", JSON.stringify(lista));
+    const util = lista.find(t => t.name === TEMPLATE_AVISO_UTILIDADE && t.language === "pt_BR");
+    const novo = (util && util.status === "APPROVED" && util.category === "UTILITY") ? TEMPLATE_AVISO_UTILIDADE : TEMPLATE_AVISO_AUGUSTO;
+    if (novo !== modeloAvisoAtivo) console.log(`[ModeloClara] modelo de aviso agora: ${novo}`);
+    modeloAvisoAtivo = novo;
+  } catch (e) {
+    console.log("[ModeloClara] erro ao conferir modelos:", e.response?.data?.error?.message || e.message);
+  }
+}
+setInterval(conferirModeloAvisoAtivo, 60 * 60 * 1000);
+
 setTimeout(async () => {
   const G = `https://graph.facebook.com/v25.0/${WABA_ID}/message_templates`;
   const auth = { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}` } };
@@ -4944,8 +4972,7 @@ setTimeout(async () => {
       }, auth).catch(e => ({ erro: JSON.stringify(e.response?.data?.error || e.message) }));
       console.log(`[ModeloClara] cadastro ${m.name}:`, JSON.stringify(c.data || c));
     }
-    const r2 = await axios.get(G, { ...auth, params: { fields: "name,status,language,category,rejected_reason", limit: 100 } });
-    console.log("[ModeloClara] status na Meta:", JSON.stringify(r2.data?.data || []));
+    await conferirModeloAvisoAtivo();
   } catch (e) {
     console.log("[ModeloClara] erro:", e.response?.data?.error?.message || e.message);
   }
