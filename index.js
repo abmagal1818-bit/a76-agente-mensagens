@@ -2003,13 +2003,6 @@ async function sincronizarEstoque() {
 sincronizarEstoque();
 setInterval(sincronizarEstoque, 30 * 60 * 1000);
 
-setInterval(async () => {
-  try {
-    await axios.get(`${BASE_URL}`);
-    console.log("[KeepAlive] ✅ Ativo");
-  } catch (e) { console.error("[KeepAlive] Erro:", e.message); }
-}, 10 * 60 * 1000);
-
 async function getMarcasFipe() {
   if (cacheMarcasFipe) return cacheMarcasFipe;
   const res = await axios.get("https://parallelum.com.br/fipe/api/v1/carros/marcas");
