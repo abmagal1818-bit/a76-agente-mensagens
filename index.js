@@ -353,7 +353,8 @@ async function salvarMensagemPendente(telefone, texto) {
 async function processarMensagensPendentes() {
   try {
     const MAX_TENTATIVAS = 5;
-    const { data: pendentes } = await supabase.from("mensagens_pendentes").select("*").order("criado_em", { ascending: true }).limit(20);
+    const { data: pendentes, error: erroBusca } = await supabase.from("mensagens_pendentes").select("*").order("criado_em", { ascending: true }).limit(20);
+    if (erroBusca) { console.error("[Retry] Erro ao buscar pendentes:", erroBusca.message); return; }
     if (!pendentes?.length) return;
     console.log(`[Retry] ${pendentes.length} mensagem(ns) pendente(s) para reprocessar`);
     for (const p of pendentes) {
@@ -3490,14 +3491,30 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
         model: "claude-sonnet-5-5",
-        max_tokens: 800,
+        max_tokens: 1500,
         system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual),
         messages: conversas[from].slice(-30)
       },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
 
-    const textoPrincipal = extrairTextoClaude(claude.data);
+    // Correcao 2026-12-16: lead da Rampage (15/12 20h14) ficou sem resposta porque a IA
+    // parou por max_tokens e o retry nao funcionava. Agora, se cortar, tenta de novo na hora
+    // com mais espaco e pedindo resposta curta, antes de cair no retry da fila.
+    let textoPrincipal = extrairTextoClaude(claude.data);
+    if (!textoPrincipal && claude.data?.stop_reason === "max_tokens") {
+      console.log(`[Anthropic] Resposta cortada para ${from}; tentando de novo agora com resposta curta`);
+      const claude2 = await axios.post("https://api.anthropic.com/v1/messages",
+        {
+          model: "claude-sonnet-5-5",
+          max_tokens: 2500,
+          system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual) + "\n\nIMPORTANTE: responda em no maximo 4 linhas curtas de WhatsApp.",
+          messages: conversas[from].slice(-30)
+        },
+        { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
+      );
+      textoPrincipal = extrairTextoClaude(claude2.data);
+    }
     if (!textoPrincipal) {
       throw new Error("[Anthropic] Resposta da IA sem conteudo de texto (stop_reason: " + (claude.data?.stop_reason || "desconhecido") + ")");
     }
@@ -3537,10 +3554,14 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     const tentativas = (tentativasAnteriores || 0) + 1;
     if (tentativas <= MAX_TENTATIVAS_PENDENTE) {
       try {
-        await supabase.from("mensagens_pendentes").insert({ telefone: from, texto: text, tentativas });
+        const { error: erroPendente } = await supabase.from("mensagens_pendentes").insert({ telefone: from, texto: text, tentativas });
+        if (erroPendente) throw new Error(erroPendente.message);
         console.log(`[Retry] Mensagem de ${from} re-agendada para retry (tentativa ${tentativas}/${MAX_TENTATIVAS_PENDENTE})`);
       } catch (e2) {
-        console.error("[Retry] Erro ao salvar pendente:", e2.message);
+        // Correcao 2026-12-16: antes o erro do Supabase (tabela inexistente) passava em
+        // silencio e a mensagem do cliente se perdia. Agora loga e tenta de novo em memoria.
+        console.error(`[Retry] Erro ao salvar pendente de ${from} (${e2.message}); retry em memoria em 2 min`);
+        setTimeout(() => processarMensagemNaFila(from, text, tentativas).catch(() => {}), 2 * 60 * 1000);
       }
       if (conversas[from]?.length) conversas[from].pop();
     } else {
