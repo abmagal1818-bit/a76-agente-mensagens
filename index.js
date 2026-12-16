@@ -144,7 +144,7 @@ axios.interceptors.response.use((resp) => {
         const texto = corpo.text?.body || corpo.image?.caption || corpo.document?.caption || corpo.video?.caption || "";
         const wamid = resp.data?.messages?.[0]?.id;
         if (wamid && texto) {
-          avisosAugustoPorWamid.set(wamid, { texto, temImagem: !!corpo.image });
+          avisosAugustoPorWamid.set(wamid, { texto, temImagem: !!corpo.image, mediaId: corpo.image?.id || null });
           setTimeout(() => avisosAugustoPorWamid.delete(wamid), 60 * 60 * 1000);
         }
       }
@@ -204,6 +204,66 @@ async function entregarAvisoForaDaJanela(texto, temImagem = false) {
     } catch (e2) { console.error("[AvisoModelo] Erro ao salvar alerta pendente:", e2.message); }
     return false;
   }
+}
+
+// ===== Fotos do cliente que nao chegaram no WhatsApp do Augusto (2026-12-16) =====
+// Caso real 16/12 09h39: cliente da Compass 2018 mandou 4 fotos para avaliacao de troca.
+// As 4 imagens para o Augusto falharam (131047, janela de 24h fechada) e cada uma virou um
+// aviso so de TEXTO pelo modelo (modelo nao leva foto). Agora:
+// 1) a foto que falhou fica guardada (o id da midia na Meta vale 30 dias);
+// 2) vai UM aviso por cliente pelo modelo, com quantas fotos e "responda FOTOS";
+// 3) quando o Augusto escreve qualquer coisa para o numero da Clara (abre a janela de 24h),
+//    as fotos guardadas sao enviadas como imagem, com a legenda/analise de cada uma.
+const fotoClientePorMedia = new Map(); // mediaId enviado ao Augusto -> { from, analise, caption }
+const fotosPendentesAugusto = [];      // { from, mediaId, legenda, ts }
+const timerAvisoFotos = {};            // por cliente: junta as fotos num aviso so
+const midiasEmReenvio = new Set();     // evita repetir o ciclo se o reenvio tambem falhar
+const VALIDADE_FOTO_PENDENTE = 7 * 24 * 60 * 60 * 1000;
+
+function guardarFotoPendenteAugusto(mediaId, legenda) {
+  const info = fotoClientePorMedia.get(mediaId) || {};
+  const from = info.from || "desconhecido";
+  if (fotosPendentesAugusto.some(f => f.mediaId === mediaId)) return;
+  fotosPendentesAugusto.push({ from, mediaId, legenda, analise: info.analise || "", ts: Date.now() });
+  console.log(`[FotosPendentes] Foto de ${from} guardada para reenviar (${fotosPendentesAugusto.length} na fila)`);
+  clearTimeout(timerAvisoFotos[from]);
+  timerAvisoFotos[from] = setTimeout(() => {
+    delete timerAvisoFotos[from];
+    const doCliente = fotosPendentesAugusto.filter(f => f.from === from);
+    if (!doCliente.length) return; // ja enviadas (o Augusto escreveu antes)
+    const n = doCliente.length;
+    const analise = doCliente.find(f => f.analise)?.analise || "";
+    const texto = `📸 ${n} ${n === 1 ? "foto" : "fotos"} do cliente ${formatarTelefone(from)} para avaliação. ` +
+      `Responda FOTOS aqui para receber ${n === 1 ? "a foto" : "as fotos"} no WhatsApp.` +
+      (analise ? ` Primeira impressão da ${NOME_IA}: ${analise}` : "");
+    entregarAvisoForaDaJanela(texto, false).catch(() => {});
+  }, 30 * 1000);
+}
+
+// Envia as fotos guardadas. So funciona com a janela aberta (Augusto acabou de escrever).
+async function enviarFotosPendentesAugusto() {
+  const agora = Date.now();
+  for (let i = fotosPendentesAugusto.length - 1; i >= 0; i--) {
+    if (agora - fotosPendentesAugusto[i].ts > VALIDADE_FOTO_PENDENTE) fotosPendentesAugusto.splice(i, 1);
+  }
+  if (!fotosPendentesAugusto.length) return 0;
+  const lote = fotosPendentesAugusto.splice(0, fotosPendentesAugusto.length);
+  let enviadas = 0;
+  for (const f of lote) {
+    midiasEmReenvio.add(f.mediaId);
+    setTimeout(() => midiasEmReenvio.delete(f.mediaId), 60 * 60 * 1000);
+    try {
+      await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+        { messaging_product: "whatsapp", to: NUMERO_AUGUSTO, type: "image", image: { id: f.mediaId, caption: String(f.legenda || "").substring(0, 1024) } },
+        { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
+      );
+      enviadas++;
+    } catch (e) {
+      console.error(`[FotosPendentes] Erro ao reenviar foto de ${f.from}:`, e.response?.data ? JSON.stringify(e.response.data) : e.message);
+    }
+  }
+  console.log(`[FotosPendentes] ✅ ${enviadas} de ${lote.length} fotos reenviadas ao consultor`);
+  return enviadas;
 }
 
 async function testarSupabase() {
@@ -1771,6 +1831,8 @@ async function notificarFotoComAnalise(from, imageBuffer, mimeType, analise, cap
       { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, ...formData.getHeaders() } }
     );
     const novoMediaId = uploadRes.data.id;
+    fotoClientePorMedia.set(novoMediaId, { from, analise, caption });
+    setTimeout(() => fotoClientePorMedia.delete(novoMediaId), VALIDADE_FOTO_PENDENTE);
 
     await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
       { messaging_product: "whatsapp", to: NUMERO_AUGUSTO, type: "image", image: { id: novoMediaId, caption: legenda.substring(0, 1024) } },
@@ -2677,6 +2739,15 @@ function ehConsultor(from) {
 async function processarComandoConsultor(from, text) {
   if (!ehConsultor(from)) return false;
   const t = text.trim().toUpperCase();
+
+  // 2026-12-16: qualquer mensagem do Augusto abre a janela de 24h -> manda as fotos guardadas.
+  const fotosEnviadas = await enviarFotosPendentesAugusto().catch(() => 0);
+  if (t === "FOTOS" || t === "FOTO") {
+    if (!fotosEnviadas) {
+      await enviarTexto(NUMERO_AUGUSTO, "✅ Nenhuma foto pendente. As fotos dos clientes também ficam no painel da conversa.");
+    }
+    return true;
+  }
 
   const ehComando = t === "PENDENCIAS" || t === "AUTORIZO" || t === "NEGO" ||
     t.startsWith("AUTORIZO ") || t.startsWith("NEGO ") || /^SIMULA[CÇ][AÃ]O\s/i.test(text) ||
@@ -3896,7 +3967,16 @@ app.post("/webhook", async (req, res) => {
           if (ehMesmoNumero(destinatario, NUMERO_AUGUSTO)) {
             const original = avisosAugustoPorWamid.get(wamid);
             avisosAugustoPorWamid.delete(wamid);
-            if (original) {
+            if (original && original.temImagem && original.mediaId && midiasEmReenvio.has(original.mediaId)) {
+              // reenvio das fotos falhou de novo: nao repetir o ciclo, so registrar no painel
+              try {
+                await supabase.from("alertas_pendentes").insert({
+                  texto: `⚠️ Uma foto de cliente não chegou no seu WhatsApp mesmo depois de você responder (erro 131047). Veja a conversa no painel.\n\n${original.texto}`
+                });
+              } catch (e) { console.error("[StatusEntrega] Erro ao salvar alerta de foto:", e.message); }
+            } else if (original && original.temImagem && original.mediaId) {
+              guardarFotoPendenteAugusto(original.mediaId, original.texto);
+            } else if (original) {
               await entregarAvisoForaDaJanela(original.texto, original.temImagem);
             } else {
               try {
