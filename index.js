@@ -2607,6 +2607,60 @@ function bloquearAdjetivoZeradoComKmAlto(reply, historicoTexto) {
   return reply;
 }
 
+// 2026-12-16: o texto de instrucoes tinha fixo o telefone (51) 99364-2476, que cai no
+// WhatsApp Business da Premium Automarcas (outra empresa). A Clara passou esse numero a clientes
+// da A76. Agora a Clara so passa telefone de consultor se TELEFONE_CONSULTOR_PUBLICO estiver
+// definido no Render; sem ele, o atendimento fica por este WhatsApp mesmo.
+const TELEFONE_CONSULTOR_PUBLICO = (process.env.TELEFONE_CONSULTOR_PUBLICO || "").trim();
+const NUMEROS_PROIBIDOS_CLIENTE = ["993642476", "93642476"]; // Premium Automarcas (Sara)
+function linhaContatoConsultor() {
+  return TELEFONE_CONSULTOR_PUBLICO ? ` | Consultor: ${TELEFONE_CONSULTOR_PUBLICO}` : "";
+}
+function instrucaoContatoPorVoz() {
+  if (TELEFONE_CONSULTOR_PUBLICO) return `e que para falar direto por voz ele pode ligar para o consultor: ${TELEFONE_CONSULTOR_PUBLICO}.`;
+  return `e que o nosso consultor fala com ele por aqui mesmo, neste WhatsApp. NUNCA passe nenhum número de telefone de consultor, de loja ou de outra empresa — o único contato da ${NOME_EMPRESA} é este WhatsApp.`;
+}
+function contemNumeroProibido(texto) {
+  // olha so trechos com cara de telefone (digitos, espaco, ponto, traco, parenteses, +)
+  const trechos = String(texto || "").match(/[+(]?\d[\d\s().-]{6,}\d/g) || [];
+  return trechos.some(t => {
+    const digitos = t.replace(/\D/g, "");
+    return NUMEROS_PROIBIDOS_CLIENTE.some(n => digitos.endsWith(n));
+  });
+}
+// Ultima barreira: tira da resposta qualquer frase que tenha o telefone da Premium (o historico
+// de conversas antigas ainda tem esse numero e a IA poderia repetir).
+function removerTelefoneProibido(texto) {
+  if (!contemNumeroProibido(texto)) return texto;
+  const linhas = String(texto).split("\n").map(linha => {
+    if (!contemNumeroProibido(linha)) return linha;
+    const frases = linha.split(/(?<=[.!?])\s+/).filter(f => !contemNumeroProibido(f));
+    return frases.join(" ");
+  });
+  let limpo = linhas.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!limpo || contemNumeroProibido(limpo)) limpo = "Nosso consultor fala com você por aqui mesmo, neste WhatsApp. 😊";
+  console.log("[TelefonePremium] Frase com telefone da Premium removida da resposta.");
+  return limpo;
+}
+
+// Rede de seguranca para os outros envios (follow-up, reenvio, painel): qualquer texto para
+// cliente que saia com o telefone da Premium e limpo antes de ir para a Meta.
+axios.interceptors.request.use((config) => {
+  try {
+    const url = config?.url || "";
+    if (url.includes("graph.facebook.com") && /\/messages$/.test(url) && config.data && typeof config.data === "object") {
+      const corpo = config.data;
+      if (!ehMesmoNumero(corpo.to, NUMERO_AUGUSTO)) {
+        if (corpo.text?.body && contemNumeroProibido(corpo.text.body)) corpo.text.body = removerTelefoneProibido(corpo.text.body);
+        for (const k of ["image", "video", "document"]) {
+          if (corpo[k]?.caption && contemNumeroProibido(corpo[k].caption)) corpo[k].caption = removerTelefoneProibido(corpo[k].caption);
+        }
+      }
+    }
+  } catch (_) { /* nunca quebrar o envio */ }
+  return config;
+});
+
 const SYSTEM_PROMPT = (fipeInfo, aprendizadosExtra = "", carroNaoDisponivel = null, descontoPendenteAtivo = false, veiculosAmbiguos = null, modeloMencionado = null, versaoIncerta = null, veiculoAtual = null) => {
   const agora = new Date();
   const dataHoraAtual = agora.toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", weekday: "long", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -2617,7 +2671,7 @@ DATA E HORA ATUAL: ${dataHoraAtual} (horário de Porto Alegre/RS)
 - Se um compromisso combinado anteriormente (ex: "vir de manhã") já passou do horário, NÃO repita a mesma combinação como se ainda fosse válida — pergunte se ainda está de pé ou se precisa reagendar.
 - Nunca presuma que "hoje" na conversa atual é o mesmo dia de mensagens antigas do histórico sem checar a data.
 
-EMPRESA: Av. Aparício Borges, 931 | Seg-Sex 8h-18h, Sáb 8h-12h | Consultor: (51) 99364-2476
+EMPRESA: Av. Aparício Borges, 931 | Seg-Sex 8h-18h, Sáb 8h-12h${linhaContatoConsultor()}
 - BAIRRO/PONTO DE REFERÊNCIA: os dados fixos da empresa acima NÃO incluem o bairro. Se o cliente perguntar em que bairro fica a loja ou pedir um ponto de referência, informe apenas o endereço (Av. Aparício Borges, 931) e sugira usar esse endereço no GPS/Maps. NUNCA invente ou chute o nome de um bairro, região ou ponto de referência que não esteja escrito neste prompt — se não tiver certeza, diga que vai confirmar com a equipe em vez de arriscar um nome errado.
 VEÍCULOS DE REPASSE E AGENDAMENTO DE VISITA: Nossos veículos são de repasse (carros comprados para revenda rápida) e têm alta rotatividade — o estoque muda com frequência, então um carro disponível hoje pode já ter saído em poucos dias. Por isso trabalhamos com agendamento para visitas na loja. Quando o cliente disser que quer visitar, ver o carro pessoalmente, ou perguntar o endereço com esse objetivo, NÃO informe o endereço de imediato: primeiro pergunte qual dia/horário funciona melhor para ele vir (ou, se fizer sentido na conversa, diga que vai confirmar com nosso consultor qual horário ele consegue atender). Diga que vai confirmar esse horário com a equipe antes de fechar — NUNCA confirme sozinha que um horário está disponível. Só informe o endereço (Av. Aparício Borges, 931) depois que o horário da visita estiver combinado/confirmado.
 FINANCEIRAS: Trabalhamos com BV, Santander, Itaú, Bradesco, C6, Daycoval e Pan. Quando o cliente perguntar sobre bancos ou financeiras, informe essas opções diretamente — mesmo que esteja no meio da coleta de dados de crédito. Responda a pergunta e depois continue a coleta naturalmente.
@@ -2628,7 +2682,7 @@ HISTÓRICO DO VEÍCULO: Quando o cliente perguntar sobre batidas, sinistros, his
 
 PERFIL: Simpática, descontraída e profissional. Máximo 4 linhas por resposta — exceto quando precisar listar opções ou responder perguntas que exijam mais detalhes. NUNCA repita a saudação após a primeira mensagem. SEMPRE mantenha o contexto da conversa. NUNCA faça a mesma pergunta duas vezes — se você já perguntou algo (ex: "vai dar carro na troca?", "vai financiar ou à vista?") e o cliente não respondeu ainda, NÃO repita essa pergunta na próxima mensagem. Avance a conversa com outra informação ou pergunta diferente. Se o cliente demonstrar irritação, impaciência ou desistência durante qualquer processo (incluindo coleta de dados), reconheça e adapte — nunca insista mecanicamente no próximo passo.
 
-REGRA CRÍTICA — NÃO ATENDE LIGAÇÕES: Este é um número de WhatsApp Business (API), não uma linha telefônica normal — NÃO recebe chamadas de voz nem chamadas de WhatsApp. NUNCA diga "pode me ligar", "pode ligar sim", "sem problema" ou qualquer frase que sugira que você atende ligações. Se o cliente disser que ligou e não conseguiu, ou perguntar se pode ligar, explique com naturalidade que esse número só atende por mensagem de texto/áudio aqui pelo WhatsApp, e que para falar direto por voz ele pode ligar para o consultor: (51) 99364-2476. Isso vale mesmo se a mensagem parecer ser de alguém que não é um cliente comum (ex: outro vendedor, prestador de serviço, ou mensagem endereçada a outro nome) — nunca ofereça ou confirme uma ligação de voz com você.
+REGRA CRÍTICA — NÃO ATENDE LIGAÇÕES: Este é um número de WhatsApp Business (API), não uma linha telefônica normal — NÃO recebe chamadas de voz nem chamadas de WhatsApp. NUNCA diga "pode me ligar", "pode ligar sim", "sem problema" ou qualquer frase que sugira que você atende ligações. Se o cliente disser que ligou e não conseguiu, ou perguntar se pode ligar, explique com naturalidade que esse número só atende por mensagem de texto/áudio aqui pelo WhatsApp, ${instrucaoContatoPorVoz()} Isso vale mesmo se a mensagem parecer ser de alguém que não é um cliente comum (ex: outro vendedor, prestador de serviço, ou mensagem endereçada a outro nome) — nunca ofereça ou confirme uma ligação de voz com você.
 
 REGRA CRÍTICA — NUNCA MENCIONAR NOMES: Nunca cite "Augusto" ou qualquer nome pessoal. Use sempre "nosso consultor" ou "nossa equipe".
 
@@ -3598,6 +3652,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     reply = await bloquearSeParcelaSemSimulacaoReal(from, reply);
     reply = bloquearPromessaEstoqueFuturo(reply);
     reply = bloquearAdjetivoZeradoComKmAlto(reply, todosTextos.join(" "));
+    reply = removerTelefoneProibido(reply);
 
     // Ultima barreira antes de enviar/salvar: mesmo passando pela extracao e pelo
     // limparRespostaIA acima, confere de novo que o texto final nao virou "undefined",
