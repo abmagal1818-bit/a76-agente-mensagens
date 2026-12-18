@@ -1560,7 +1560,7 @@ async function enviarMensagemTemplate(telefone, nomeTemplate, parametros = []) {
       type: "body",
       parameters: parametros.map(p => ({ type: "text", text: String(p).slice(0, 100) }))
     }] : [];
-    await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+    const resp = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
       {
         messaging_product: "whatsapp",
         to: telefone,
@@ -1573,7 +1573,10 @@ async function enviarMensagemTemplate(telefone, nomeTemplate, parametros = []) {
       },
       { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
     );
-    return true;
+    // Devolve o wamid (texto, conta como "true" nos if) para quem salva a mensagem
+    // gravar junto. Sem o wamid, o webhook de status nao acha a linha e o CRM
+    // nao mostra entregue/lido para templates.
+    return resp.data?.messages?.[0]?.id || true;
   } catch (e) {
     console.error(`[Template] Erro ao enviar "${nomeTemplate}":`, e.response?.data ? JSON.stringify(e.response.data) : e.message);
     return false;
@@ -1692,16 +1695,18 @@ async function processarFollowUpsPendentes() {
         const veiculo = followup.veiculo_interesse || "nossos veículos";
         const enviouTemplate = await enviarMensagemTemplate(followup.telefone, TEMPLATE_FOLLOWUP, [veiculo]);
 
+        let wamidFollowUp = typeof enviouTemplate === "string" ? enviouTemplate : null;
         if (!enviouTemplate) {
           console.log(`[FollowUp] Template falhou, tentando texto livre para ${followup.telefone}`);
-          await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+          const respLivre = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
             { messaging_product: "whatsapp", to: followup.telefone, text: { body: mensagem } },
             { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
           );
+          wamidFollowUp = respLivre.data?.messages?.[0]?.id || null;
         }
 
         await supabase.from("followups").update({ enviado: true }).eq("id", followup.id);
-        await salvarMensagem(followup.telefone, "sara", mensagem);
+        await salvarMensagem(followup.telefone, "sara", mensagem, wamidFollowUp);
         if (!conversas[followup.telefone]) conversas[followup.telefone] = [];
         conversas[followup.telefone].push({ role: "assistant", content: mensagem });
         await notificarAugusto(followup.telefone, `[FollowUp]: ${mensagem}`, false);
@@ -4819,7 +4824,7 @@ app.post("/painel/iniciar-contato", async (req, res) => {
     if (enviou) {
       console.log(`[Contato Manual] ✅ Template enviado para ${telefone} — ${veiculoTexto}`);
       const textoRegistro = `[Template de contato manual enviado: ${veiculoTexto}]`;
-      await salvarMensagem(telefone, "intervencao", textoRegistro);
+      await salvarMensagem(telefone, "intervencao", textoRegistro, typeof enviou === "string" ? enviou : null);
       await atualizarEstagio(telefone, "quente", veiculoTexto);
       if (!conversas[telefone]) conversas[telefone] = [];
       conversas[telefone].push({ role: "assistant", content: textoRegistro });
@@ -4843,7 +4848,7 @@ app.post("/painel/template", async (req, res) => {
       const textoRegistro = `[Template ${TEMPLATE_FOLLOWUP} enviado manualmente: ${veiculo}]`;
       if (!conversas[tel]) conversas[tel] = [];
       conversas[tel].push({ role: "assistant", content: textoRegistro });
-      await salvarMensagem(tel, "intervencao", textoRegistro);
+      await salvarMensagem(tel, "intervencao", textoRegistro, typeof enviou === "string" ? enviou : null);
       return res.redirect("/painel/chat/" + tel);
     } else {
       return res.redirect("/painel/chat/" + tel + "?erro=1");
