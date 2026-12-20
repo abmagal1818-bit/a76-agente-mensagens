@@ -2592,11 +2592,19 @@ function formatarEstoque(modeloFiltro = null) {
       return termos.some(t => modelo.includes(t));
     });
     const lista = relevantes.length > 0 ? relevantes : estoqueAtual;
-    return lista.map(v => {
+    const detalhados = lista.map(v => {
       const cabecalho = `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`;
       const descricaoCompleta = limparTexto(v.descricao || "").substring(0, 500);
       return descricaoCompleta ? `${cabecalho}\n Detalhes do anúncio: ${descricaoCompleta}` : cabecalho;
     }).join("\n\n");
+    // 2026-12-20: com o filtro, a IA via so os carros do modelo em conversa e dizia que os
+    // outros "nao estavam no estoque" (caso 207 SW x Audi S3/e-tron, 20/12 18h-19h, cliente
+    // recebeu sim e nao 4 vezes). Agora o resto do estoque vai junto, em lista resumida.
+    if (relevantes.length === 0) return detalhados;
+    const outros = estoqueAtual.filter(v => !relevantes.includes(v)).map(v =>
+      `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`
+    ).join("\n");
+    return `${detalhados}${outros ? `\n\nDEMAIS CARROS DO ESTOQUE (também disponíveis, lista resumida sem detalhes):\n${outros}` : ""}`;
   }
   return estoqueAtual.map(v =>
     `${limparTexto(v.modelo || "")} ${v.ano || ""} - ${Number(v.km || 0).toLocaleString("pt-BR")} km - R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`
