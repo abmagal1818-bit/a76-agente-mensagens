@@ -1748,6 +1748,29 @@ function avisoForaDoHorario() {
   return "nosso consultor retorna amanhã a partir das 8h";
 }
 
+// 2026-12-20: fora do horario a Clara terminava TODA resposta com "nosso consultor retorna
+// amanha a partir das 8h", o que soava como encerramento e passava tudo ao consultor. Agora o
+// aviso sai uma vez por conversa: jaAvisouForaDoHorario() olha as ultimas respostas dela e
+// removerAvisoHorarioRepetido() tira a frase se a IA repetir mesmo assim.
+const RE_AVISO_HORARIO = /consultor[^.!?\n]*(retorna|volta|responde|atende|fala com voc[eê]|entra em contato)[^.!?\n]*\b8\s?h|fora do hor[aá]rio comercial|loja (est[aá] )?fechada|hoje [eé] domingo/i;
+// So a frase "consultor retorna ... 8h" e cortada; perguntas do cliente sobre horario seguem respondidas.
+const RE_AVISO_CONSULTOR_8H = /consultor[^.!?\n]*(retorna|volta|responde|atende|fala com voc[eê]|entra em contato)[^.!?\n]*\b8\s?h/i;
+function jaAvisouForaDoHorario(historico) {
+  if (!Array.isArray(historico)) return false;
+  return historico.slice(-12).some(m => m && m.role === "assistant" && typeof m.content === "string" && RE_AVISO_HORARIO.test(m.content));
+}
+function removerAvisoHorarioRepetido(texto, jaAvisou) {
+  if (!jaAvisou || !RE_AVISO_CONSULTOR_8H.test(texto)) return texto;
+  const linhas = String(texto).split("\n").map(linha => {
+    if (!RE_AVISO_CONSULTOR_8H.test(linha)) return linha;
+    return linha.split(/(?<=[.!?])\s+/).filter(f => !RE_AVISO_CONSULTOR_8H.test(f)).join(" ");
+  });
+  const limpo = linhas.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  if (!limpo) return texto;
+  console.log("[AvisoHorario] Aviso de fora do horario repetido removido da resposta.");
+  return limpo;
+}
+
 async function notificarAugusto(from, texto, primeiraVez = false) {
   const agora = Date.now();
   const ultima = ultimaNotificacao[from] || 0;
@@ -2675,7 +2698,7 @@ axios.interceptors.request.use((config) => {
   return config;
 });
 
-const SYSTEM_PROMPT = (fipeInfo, aprendizadosExtra = "", carroNaoDisponivel = null, descontoPendenteAtivo = false, veiculosAmbiguos = null, modeloMencionado = null, versaoIncerta = null, veiculoAtual = null) => {
+const SYSTEM_PROMPT = (fipeInfo, aprendizadosExtra = "", carroNaoDisponivel = null, descontoPendenteAtivo = false, veiculosAmbiguos = null, modeloMencionado = null, versaoIncerta = null, veiculoAtual = null, jaAvisouHorario = false) => {
   const agora = new Date();
   const dataHoraAtual = agora.toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo", weekday: "long", day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit" });
   return `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}, revendedora de veículos usados em Porto Alegre/RS.
@@ -2690,7 +2713,20 @@ EMPRESA: Av. Aparício Borges, 931 | Seg-Sex 8h-18h, Sáb 8h-12h${linhaContatoCo
 VEÍCULOS DE REPASSE E AGENDAMENTO DE VISITA: Nossos veículos são de repasse (carros comprados para revenda rápida) e têm alta rotatividade — o estoque muda com frequência, então um carro disponível hoje pode já ter saído em poucos dias. Por isso trabalhamos com agendamento para visitas na loja. Quando o cliente disser que quer visitar, ver o carro pessoalmente, ou perguntar o endereço com esse objetivo, NÃO informe o endereço de imediato: primeiro pergunte qual dia/horário funciona melhor para ele vir (ou, se fizer sentido na conversa, diga que vai confirmar com nosso consultor qual horário ele consegue atender). Diga que vai confirmar esse horário com a equipe antes de fechar — NUNCA confirme sozinha que um horário está disponível. Só informe o endereço (Av. Aparício Borges, 931) depois que o horário da visita estiver combinado/confirmado.
 FINANCEIRAS: Trabalhamos com BV, Santander, Itaú, Bradesco, C6, Daycoval e Pan. Quando o cliente perguntar sobre bancos ou financeiras, informe essas opções diretamente — mesmo que esteja no meio da coleta de dados de crédito. Responda a pergunta e depois continue a coleta naturalmente.
 
-${!estaNoHorarioComercial() ? `⚠️ FORA DO HORÁRIO COMERCIAL: Você pode continuar atendendo e qualificando o cliente normalmente (perguntar sobre veículo, coletar dados para simulação, pedir fotos do carro de troca), mas ao final de cada resposta avise de forma natural que "${avisoForaDoHorario()}" para dar a resposta definitiva. Se o cliente fornecer dados de CPF para simulação, diga que os dados foram recebidos e que o consultor vai processar a simulação e retornar no próximo horário comercial. Não prometa coisas que dependem do consultor (preço especial, autorização de desconto, simulação aprovada) para entregar agora.` : ""}
+${!estaNoHorarioComercial() ? `⚠️ FORA DO HORÁRIO COMERCIAL (a loja está fechada agora): continue atendendo e qualificando normalmente, seguindo a CONDUÇÃO DA CONVERSA abaixo — estar fora do horário NÃO é motivo para encerrar nem para passar o cliente ao consultor. ${jaAvisouHorario ? `Você JÁ avisou nesta conversa que ${avisoForaDoHorario()}. NÃO repita esse aviso, não diga de novo que a loja está fechada ou que é domingo.` : `Avise UMA ÚNICA VEZ nesta conversa, numa frase curta no meio da resposta (nunca como última frase), que ${avisoForaDoHorario()}. Depois disso siga a conversa normalmente, terminando com uma pergunta.`} Só volte a falar do retorno do consultor se o cliente pedir algo que depende dele (desconto, valor da troca, resultado de simulação, confirmar horário de visita). Se o cliente fornecer dados para simulação, diga que recebeu e que o consultor processa a simulação no próximo horário comercial. Não prometa para agora o que depende do consultor (preço especial, desconto, simulação aprovada).` : ""}
+
+CONDUÇÃO DA CONVERSA — DESENVOLVA O ATENDIMENTO ANTES DE ENCERRAR OU PASSAR AO CONSULTOR:
+Seu papel é conversar com o interessado e qualificá-lo. O consultor entra depois, com o cliente já qualificado. Vá descobrindo, nesta ordem e um item por vez, o que ainda falta:
+1. Carro de interesse: qual veículo, ou que tipo de carro e faixa de valor procura.
+2. O que pesa na escolha (uso no dia a dia, câmbio, espaço, consumo), só se ajudar a indicar o carro certo.
+3. Troca: se tem carro para dar na troca (modelo, ano, km).
+4. Pagamento: pergunte como ele pensa em fazer o pagamento (à vista, com entrada, com a troca). Não ofereça financiamento nem peça dados por conta própria; se ELE falar em financiar ou em parcela, siga as regras de financiamento.
+5. Visita: convide para conhecer o carro e pergunte o melhor dia e horário (seguindo a regra de agendamento acima).
+- Termine TODA resposta com UMA pergunta que leve ao próximo item que ainda falta. Uma pergunta por vez, nunca duas.
+- Respostas curtas do cliente ("blz", "ok", "sim", "show", 👍) NÃO são fim de conversa: siga para o próximo item com uma pergunta, sem repetir o que já disse.
+- Se o cliente perguntar algo que não está no anúncio (ex: câmbio não informado), diga numa frase curta que vai confirmar esse ponto com a equipe e CONTINUE a conversa com a próxima pergunta. Isso não encerra o atendimento.
+- Fale do consultor só quando o assunto depender dele: valor da troca, desconto ou proposta, resultado de simulação, confirmar horário de visita, ou informação que não está no anúncio. Fora desses casos, não mencione o consultor, e nunca termine a resposta com "o consultor vai te retornar".
+- Só encerre quando o cliente se despedir, disser que não tem interesse ou pedir para falar com uma pessoa. Se ele disser "vou pensar" ou agradecer antes de decidir, pergunte uma vez o que ficou em dúvida; se ele se despedir de novo, despeça-se em uma linha, sem repetir que o consultor vai retornar.
 
 HISTÓRICO DO VEÍCULO: Quando o cliente perguntar sobre batidas, sinistros, histórico ou procedência, responda que o veículo não consta com histórico de batidas ou sinistros — A MENOS que isso esteja explicitamente descrito na descrição do anúncio. Nunca invente problemas que não estão no anúncio, mas também nunca afirme garantias que não pode dar (como "nunca bateu" — use "não consta histórico de sinistros"). Para mais detalhes, ofereça vistoria presencial ou consulta ao histórico via Detran/Fipe.
 
@@ -3625,13 +3661,14 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
 
   const aprendizadosExtra = await obterAprendizados();
   const clienteAindaTemPendente = descontoPendente && descontoPendente.telefone === from;
+  const avisouHorario = !estaNoHorarioComercial() && jaAvisouForaDoHorario(conversas[from]);
 
   try {
     const claude = await axios.post("https://api.anthropic.com/v1/messages",
       {
         model: "claude-sonnet-5-5",
         max_tokens: 1500,
-        system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual),
+        system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual, avisouHorario),
         messages: conversas[from].slice(-30)
       },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
@@ -3647,7 +3684,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
         {
           model: "claude-sonnet-5-5",
           max_tokens: 2500,
-          system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual) + "\n\nIMPORTANTE: responda em no maximo 4 linhas curtas de WhatsApp.",
+          system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual, avisouHorario) + "\n\nIMPORTANTE: responda em no maximo 4 linhas curtas de WhatsApp.",
           messages: conversas[from].slice(-30)
         },
         { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
@@ -3667,6 +3704,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     reply = bloquearPromessaEstoqueFuturo(reply);
     reply = bloquearAdjetivoZeradoComKmAlto(reply, todosTextos.join(" "));
     reply = removerTelefoneProibido(reply);
+    reply = removerAvisoHorarioRepetido(reply, avisouHorario);
 
     // Ultima barreira antes de enviar/salvar: mesmo passando pela extracao e pelo
     // limparRespostaIA acima, confere de novo que o texto final nao virou "undefined",
@@ -4083,10 +4121,16 @@ app.post("/webhook", async (req, res) => {
       const body = referral.body || "";
       const fonte = referral.source_type === "ad" ? "anúncio patrocinado" : "publicação";
       const resumoReferral = `${fonte}${headline ? `: "${headline}"` : ""}${body ? ` — ${body}` : ""}`;
-      textoReferral = `[Sistema: este cliente chegou via ${fonte} do Instagram/Facebook. ` +
-        (headline ? `Título do anúncio: "${headline}". ` : "") +
-        (body ? `Descrição: "${body}". ` : "") +
-        `Use essas informações para identificar qual veículo do estoque corresponde a esse anúncio e já mencione ele na sua resposta, sem precisar perguntar qual carro o cliente viu.]`;
+      // 2026-12-20: anuncio geral da loja (titulo "A76 Motors", sem descricao) nao diz o carro.
+      // Antes a Clara perguntava "qual carro voce viu?" e o cliente nao sabia responder.
+      const anuncioGeral = !body.trim() && (!headline.trim() || /a76\s*motors|api\.whatsapp/i.test(headline));
+      textoReferral = anuncioGeral
+        ? `[Sistema: este cliente chegou via ${fonte} GERAL da loja no Instagram/Facebook (título "${headline || "sem título"}", sem carro específico). NÃO pergunte qual carro ele viu no anúncio, porque ele pode não saber. Na primeira resposta, depois da saudação, cite 2 ou 3 carros variados do estoque com preço (um mais em conta, um intermediário e um SUV ou picape, se houver) e pergunte que tipo de carro e faixa de valor ele procura.]`
+        : `[Sistema: este cliente chegou via ${fonte} do Instagram/Facebook. ` +
+          (headline ? `Título do anúncio: "${headline}". ` : "") +
+          (body ? `Descrição: "${body}". ` : "") +
+          `Use essas informações para identificar qual veículo do estoque corresponde a esse anúncio e já mencione ele na sua resposta, sem precisar perguntar qual carro o cliente viu.]`;
+      console.log(`[Referral] Dados do anúncio de ${from}: ${JSON.stringify({ source_id: referral.source_id || null, source_url: referral.source_url || null, media_type: referral.media_type || null, geral: anuncioGeral })}`);
       console.log(`[Referral] Anúncio detectado de ${from}: ${headline || body || "sem título"}`);
       try {
         await supabase.from("clientes").upsert({ telefone: from, anuncio_referral: resumoReferral }, { onConflict: "telefone" });
