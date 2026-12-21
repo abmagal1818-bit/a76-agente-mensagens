@@ -3028,7 +3028,7 @@ async function avisarAnuncioSemCarros(sourceId, headline, from) {
     if (!data || data.length === 0) return; // ja existia
     const numero = String(from).replace(/\D/g, "");
     await enviarTexto(NUMERO_AUGUSTO,
-      `📢 *Lead de anúncio sem carros cadastrados*\nAnúncio: ${headline || "sem título"}\nCliente: +${numero}\n\nPara a Clara saber quais carros esse anúncio mostra, responda com os códigos dos carros (ou placa, ou modelo e ano) separados por vírgula:\n\nANUNCIO ${sourceId} A76-0582, A76-0601, Prisma 2016`);
+      `📢 *Lead de anúncio sem carros cadastrados*\nAnúncio: ${headline || "sem título"}\nCliente: +${numero}\n\nPara a Clara saber quais carros esse anúncio mostra, responda com os códigos dos carros (ou placa, ou modelo e ano) separados por vírgula:\n\nANUNCIO ${sourceId} A76-0582, A76-0601, Prisma 2016\n\nOu cole a legenda do Reel depois do número:\nANUNCIO ${sourceId} (legenda do Reel)`);
     console.log(`[AnuncioCarros] Aviso de anúncio sem cadastro enviado (${sourceId})`);
   } catch (e) { console.error("[AnuncioCarros] Erro ao avisar:", e.message); }
 }
@@ -3038,6 +3038,46 @@ function notaCarrosDoAnuncio(carros) {
     return `[Sistema: este cliente chegou via anúncio patrocinado do Instagram/Facebook que mostra este carro:\n${lista}\nJá mencione ele na sua resposta, sem perguntar qual carro o cliente viu.]`;
   }
   return `[Sistema: este cliente chegou via anúncio patrocinado do Instagram/Facebook (Reels/Stories de campanha) que mostra ESTES carros:\n${lista}\nNa primeira resposta, depois da saudação, cite esses carros de forma curta (modelo, ano e preço) e pergunte qual deles chamou a atenção. Trabalhe a conversa em cima desses carros; só ofereça outros do estoque se o cliente pedir ou se nenhum deles servir.]`;
+}
+// 2026-12-21: le os carros direto do texto do anuncio ou da legenda do Reel ("Argo Drive 2018,
+// Ranger Limited 2011 ..." ou "• Peugeot 207 SW 2009 — R$ 13.990"). Cada trecho precisa ter um
+// ano e bater uma palavra do MODELO do carro (marca sozinha nao serve). Devolve no maximo 10 carros.
+function carrosNoTextoDoAnuncio(texto, estoque) {
+  const lista = estoque || estoqueAtual;
+  const trechos = String(texto || "")
+    .replace(/#[\wÀ-ú]+/g, " ")
+    .split(/\n|•|;|,|\||\s+e\s+/i)
+    .map(t => t.split(":").pop())
+    .map(t => t.replace(/[—–-]?\s*R\$\s*[\d.,]+(\s*mil)?/gi, " ").replace(/[^\p{L}\p{N}\s.\-/]/gu, " ").replace(/\s+/g, " ").trim())
+    .filter(t => /\b(19[89]\d|20[0-3]\d)\b/.test(t));
+  const achados = [];
+  for (const trecho of trechos) {
+    const alvo = trecho.toLowerCase();
+    const ano = Number(alvo.match(/\b(19[89]\d|20[0-3]\d)\b/)[1]);
+    let melhor = null, melhorScore = 0, empate = false;
+    for (const v of lista) {
+      const anoV = Number(String(v.ano || "").slice(0, 4));
+      if (!anoV || Math.abs(anoV - ano) > 1) continue;
+      const palavras = palavrasDoModelo(v.modeloBase || v.modelo || "");
+      const acertosModelo = palavras.filter(p => contemPalavraInteira(alvo, p)).length;
+      if (acertosModelo === 0) continue;
+      // O nome do modelo (primeira palavra: Ranger, XC90, 207) precisa aparecer, ou entao duas
+      // palavras do modelo. Ano diferente em 1 so vale com duas palavras batendo (Volvo XC90 D5
+      // 2018 do anuncio nao e o XC90 T6 2019 do estoque).
+      const primeira = limparTexto(v.modeloBase || "").toLowerCase().split(/\s+/)[0] || "";
+      const bateNome = primeira && contemPalavraInteira(alvo, primeira);
+      if (!bateNome && acertosModelo < 2) continue;
+      if (anoV !== ano && acertosModelo < 2) continue;
+      const acertosMarca = extrairPalavrasRelevantes(v.marca || "").filter(p => contemPalavraInteira(alvo, p)).length;
+      const acertosVersao = extrairPalavrasRelevantes(v.versaoTexto || "").filter(p => contemPalavraInteira(alvo, p)).length;
+      const score = acertosModelo * 3 + acertosMarca + acertosVersao + (anoV === ano ? 2 : 0);
+      if (score > melhorScore) { melhor = v; melhorScore = score; empate = false; }
+      else if (score === melhorScore) empate = true;
+    }
+    if (melhor && !empate && !achados.some(a => a.id === melhor.id)) achados.push(melhor);
+    if (achados.length >= 10) break;
+  }
+  return achados;
 }
 async function processarComandoAnuncio(text) {
   const m = String(text).trim().match(/^AN[UÚ]NCIOS?\b\s*(\S+)?\s*([\s\S]*)$/i);
@@ -3051,6 +3091,18 @@ async function processarComandoAnuncio(text) {
   if (!m[2].trim()) {
     await enviarTexto(NUMERO_AUGUSTO, `Faltou a lista de carros. Exemplo:\nANUNCIO ${m[1]} A76-0582, A76-0601, Prisma 2016`);
     return true;
+  }
+  // Legenda do Reel colada inteira (com precos, marcadores ou varias linhas): le os carros dela.
+  const textoColado = m[2].trim();
+  if (/R\$|•|\n/.test(textoColado)) {
+    const carros = carrosNoTextoDoAnuncio(textoColado);
+    if (carros.length) {
+      const { error } = await supabase.from("anuncios_veiculos").upsert(
+        { source_id: m[1], texto_cadastro: "legenda colada", veiculo_ids: carros.map(v => String(v.id)), atualizado_em: new Date().toISOString() },
+        { onConflict: "source_id" });
+      await enviarTexto(NUMERO_AUGUSTO, error ? `Erro ao cadastrar: ${error.message}` : `📢 Anúncio ${m[1]} cadastrado com ${carros.length} carro(s) da legenda:\n${carros.map(v => `✅ ${limparTexto(v.modelo)} ${v.ano || ""}`).join("\n")}\n\nSe faltou algum, mande o comando de novo com a lista completa.`);
+      return true;
+    }
   }
   try {
     const { ids, resultados } = await cadastrarAnuncioVeiculos(m[1], m[2].trim());
@@ -4360,6 +4412,15 @@ app.post("/webhook", async (req, res) => {
       const sourceIdAnuncio = referral.source_id ? String(referral.source_id) : null;
       const anuncioCarros = await buscarCarrosDoAnuncio(sourceIdAnuncio);
       let carrosDoAnuncio = anuncioCarros?.carros || [];
+      // 2026-12-21: carros escritos no texto do anuncio (lista da campanha) entram direto.
+      if (!carrosDoAnuncio.length && body.trim()) {
+        carrosDoAnuncio = carrosNoTextoDoAnuncio(`${headline}\n${body}`);
+        if (carrosDoAnuncio.length >= 2 && sourceIdAnuncio && !anuncioCarros?.cadastrado) {
+          supabase.from("anuncios_veiculos").upsert(
+            { source_id: sourceIdAnuncio, titulo: headline || null, texto_cadastro: "lido do texto do anúncio", veiculo_ids: carrosDoAnuncio.map(v => String(v.id)), atualizado_em: new Date().toISOString() },
+            { onConflict: "source_id" }).then(({ error }) => { if (error) console.error("[AnuncioCarros] Erro ao salvar do texto:", error.message); });
+        }
+      }
       if (!carrosDoAnuncio.length) {
         const codigosTexto = [...new Set(`${headline} ${body}`.toUpperCase().match(/A76-?\d{3,5}/g) || [])];
         for (const c of codigosTexto.slice(0, 10)) {
