@@ -1242,6 +1242,23 @@ async function buscarMensagens(telefone) {
   } catch (e) { return []; }
 }
 
+// 2026-12-21: o CRM (template de retomada, mensagem manual, fotos) e o follow-up criavam a
+// conversa em memoria VAZIA quando ela nao estava carregada (ex.: depois de reiniciar). Ai a
+// resposta do cliente ao template ("Pode sim") chegava sem historico e a Clara recomecava do
+// zero (caso Rampage/Toro, 5553...7167, 21/12 9h48). Agora carrega o historico do banco antes.
+async function garantirHistoricoConversa(tel) {
+  if (conversas[tel]) return conversas[tel];
+  try {
+    const msgs = await buscarMensagens(tel);
+    conversas[tel] = (msgs || []).slice(-20).map(m => ({
+      role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
+      content: m.texto || ""
+    }));
+    if (conversas[tel].length) console.log(`[Histórico] Recuperado antes de envio: ${conversas[tel].length} msgs de ${tel}`);
+  } catch (e) { conversas[tel] = []; }
+  return conversas[tel];
+}
+
 async function listarConversas() {
   try {
     const { data } = await supabase.from("mensagens").select("telefone, texto, tipo, criado_em").order("criado_em", { ascending: false });
@@ -1706,8 +1723,8 @@ async function processarFollowUpsPendentes() {
         }
 
         await supabase.from("followups").update({ enviado: true }).eq("id", followup.id);
+        await garantirHistoricoConversa(followup.telefone);
         await salvarMensagem(followup.telefone, "sara", mensagem, wamidFollowUp);
-        if (!conversas[followup.telefone]) conversas[followup.telefone] = [];
         conversas[followup.telefone].push({ role: "assistant", content: mensagem });
         await notificarAugusto(followup.telefone, `[FollowUp]: ${mensagem}`, false);
 
@@ -2826,6 +2843,7 @@ Seu papel é conversar com o interessado e qualificá-lo. O consultor entra depo
 - Respostas curtas do cliente ("blz", "ok", "sim", "show", 👍) NÃO são fim de conversa: siga para o próximo item com uma pergunta, sem repetir o que já disse.
 - Se o cliente perguntar algo que não está no anúncio (ex: câmbio não informado), diga numa frase curta que vai confirmar esse ponto com a equipe e CONTINUE a conversa com a próxima pergunta. Isso não encerra o atendimento.
 - Fale do consultor só quando o assunto depender dele: valor da troca, desconto ou proposta, resultado de simulação, confirmar horário de visita, ou informação que não está no anúncio. Fora desses casos, não mencione o consultor, e nunca termine a resposta com "o consultor vai te retornar".
+- RETOMADA: se no histórico aparece um template de retomada ou contato enviado pela equipe (texto que começa com "[Template"), o cliente que responde agora JÁ é conhecido. Não se apresente de novo e não recomece: continue a negociação exatamente de onde parou (carro de interesse, troca, entrada, financiamento, valores que o consultor já tratou), lembrando em uma frase onde vocês estavam e seguindo com o próximo passo.
 - Só encerre quando o cliente se despedir, disser que não tem interesse ou pedir para falar com uma pessoa. Se ele disser "vou pensar" ou agradecer antes de decidir, pergunte uma vez o que ficou em dúvida; se ele se despedir de novo, despeça-se em uma linha, sem repetir que o consultor vai retornar.
 
 HISTÓRICO DO VEÍCULO: Quando o cliente perguntar sobre batidas, sinistros, histórico ou procedência, responda que o veículo não consta com histórico de batidas ou sinistros — A MENOS que isso esteja explicitamente descrito na descrição do anúncio. Nunca invente problemas que não estão no anúncio, mas também nunca afirme garantias que não pode dar (como "nunca bateu" — use "não consta histórico de sinistros"). Para mais detalhes, ofereça vistoria presencial ou consulta ao histórico via Detran/Fipe.
@@ -4999,7 +5017,7 @@ app.post("/painel/enviar-fotos", async (req, res) => {
   try {
     console.log(`[Painel Fotos] Enviando ${veiculo.fotos.length} fotos do ${veiculo.modelo} para ${tel}`);
     await enviarFotosVeiculo(tel, veiculo, null);
-    if (!conversas[tel]) conversas[tel] = [];
+    await garantirHistoricoConversa(tel);
     conversas[tel].push({ role: "user", content: `[Sistema: fotos enviadas do ${limparTexto(veiculo.modelo)} pelo consultor via painel]` });
     res.redirect("/painel/chat/" + tel);
   } catch (e) {
@@ -5034,8 +5052,8 @@ app.post("/painel/enviar-video", uploadMiddleware.single("video"), async (req, r
     if (legenda) corpo.video.caption = legenda;
     await enviarWhatsApp(tel, corpo);
 
+    await garantirHistoricoConversa(tel);
     await salvarMensagem(tel, "intervencao", `[Vídeo enviado: ${legenda || videoUrl}]`);
-    if (!conversas[tel]) conversas[tel] = [];
     conversas[tel].push({ role: "assistant", content: `[Sistema: vídeo enviado pelo consultor via painel]` });
     console.log(`[Vídeo] ✅ Enviado para ${tel}`);
     res.redirect("/painel/chat/" + tel);
@@ -5066,7 +5084,7 @@ app.post("/painel/enviar", async (req, res) => {
       );
       console.log(`[Painel] ✅ Enviado! Resposta Meta:`, JSON.stringify(resp.data));
       const wamid = resp.data?.messages?.[0]?.id || null;
-      if (!conversas[tel]) conversas[tel] = [];
+      await garantirHistoricoConversa(tel);
       conversas[tel].push({ role: "assistant", content: texto });
       await salvarMensagem(tel, "intervencao", texto, wamid);
       await marcarIntervencaoManual(tel);
@@ -5098,9 +5116,9 @@ app.post("/painel/iniciar-contato", async (req, res) => {
     if (enviou) {
       console.log(`[Contato Manual] ✅ Template enviado para ${telefone} — ${veiculoTexto}`);
       const textoRegistro = `[Template de contato manual enviado: ${veiculoTexto}]`;
+      await garantirHistoricoConversa(telefone);
       await salvarMensagem(telefone, "intervencao", textoRegistro, typeof enviou === "string" ? enviou : null);
       await atualizarEstagio(telefone, "quente", veiculoTexto);
-      if (!conversas[telefone]) conversas[telefone] = [];
       conversas[telefone].push({ role: "assistant", content: textoRegistro });
       res.json({ ok: true });
     } else {
@@ -5120,7 +5138,7 @@ app.post("/painel/template", async (req, res) => {
     const enviou = await enviarMensagemTemplate(tel, TEMPLATE_FOLLOWUP, [veiculo]);
     if (enviou) {
       const textoRegistro = `[Template ${TEMPLATE_FOLLOWUP} enviado manualmente: ${veiculo}]`;
-      if (!conversas[tel]) conversas[tel] = [];
+      await garantirHistoricoConversa(tel);
       conversas[tel].push({ role: "assistant", content: textoRegistro });
       await salvarMensagem(tel, "intervencao", textoRegistro, typeof enviou === "string" ? enviou : null);
       return res.redirect("/painel/chat/" + tel);
@@ -5149,7 +5167,7 @@ app.post("/painel/intervencao", async (req, res) => {
       { messaging_product: "whatsapp", to: from, text: { body: texto } },
       { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } }
     );
-    if (!conversas[from]) conversas[from] = [];
+    await garantirHistoricoConversa(from);
     conversas[from].push({ role: "assistant", content: texto });
     await salvarMensagem(from, "intervencao", texto);
     await marcarIntervencaoManual(from);
