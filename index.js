@@ -2030,7 +2030,7 @@ async function buscarEstoqueInstagram() {
   } catch (e) { console.error("[Instagram] Erro:", e.message); return []; }
 }
 
-const CAMPOS_VEICULO_ESTOQUE = "id, marca, modelo, versao, ano_fabricacao, ano_modelo, km, preco, descricao, fotos, cambio, combustivel, cor";
+const CAMPOS_VEICULO_ESTOQUE = "id, codigo, placa, marca, modelo, versao, ano_fabricacao, ano_modelo, km, preco, descricao, fotos, cambio, combustivel, cor";
 
 function mapearVeiculoSupabase(v) {
   return {
@@ -2046,7 +2046,9 @@ function mapearVeiculoSupabase(v) {
     fotos: Array.isArray(v.fotos) ? v.fotos : [],
     cambio: v.cambio,
     combustivel: v.combustivel,
-    cor: v.cor
+    cor: v.cor,
+    codigo: v.codigo || "",
+    placa: v.placa || ""
   };
 }
 
@@ -2069,6 +2071,71 @@ async function buscarVeiculoAtualizado(id) {
     return null;
   }
 }
+
+// CRM, envio de fotos (21/12): o consultor acha o carro digitando o nome, o ano,
+// o codigo A76-XXXX ou a placa, em vez de rolar uma lista com ~180 carros no celular.
+function escaparHtmlCrm(str) {
+  return String(str == null ? "" : str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+function normalizarBuscaCrm(str) {
+  return String(str || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\s+/g, " ").trim();
+}
+function htmlOpcoesFotosCrm(veiculos) {
+  return veiculos.filter(v => v.fotos?.length > 0).map(v => {
+    const id = (v.id || limparTexto(v.modelo || '') + '_' + (v.ano || ''));
+    const nome = limparTexto(v.modelo || '') + ' ' + (v.ano || '');
+    const detalhe = Number(v.km || 0).toLocaleString('pt-BR') + ' km · R$ ' + Number(v.preco || 0).toLocaleString('pt-BR') +
+      (v.codigo ? ' · ' + v.codigo : '') + ' · ' + v.fotos.length + ' fotos';
+    const busca = normalizarBuscaCrm([v.modelo, v.ano, v.codigo, v.placa, v.cor].filter(Boolean).join(' '));
+    return '<button type="button" class="carro-opcao" data-id="' + escaparHtmlCrm(id) + '" data-busca="' + escaparHtmlCrm(busca) + '">' +
+      '<span class="carro-nome">' + escaparHtmlCrm(nome) + '</span><span class="carro-det">' + escaparHtmlCrm(detalhe) + '</span></button>';
+  }).join('');
+}
+const SCRIPT_BUSCA_FOTOS_CRM = `
+(function(){
+  var form = document.getElementById("form-fotos");
+  if (!form) return;
+  var campo = document.getElementById("busca-carro");
+  var lista = document.getElementById("lista-carros");
+  var oculto = document.getElementById("modelo-id");
+  var escolhido = document.getElementById("carro-escolhido");
+  var contador = document.getElementById("contador-carros");
+  var botao = form.querySelector("button[type=submit]");
+  var opcoes = Array.prototype.slice.call(lista.querySelectorAll(".carro-opcao"));
+  function norm(t){ return String(t || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").toLowerCase().replace(/[^a-z0-9 ]/g, "").replace(/\\s+/g, " ").trim(); }
+  function filtrar(){
+    var termos = norm(campo.value).split(" ").filter(Boolean);
+    var n = 0;
+    opcoes.forEach(function(o){
+      var b = o.getAttribute("data-busca");
+      var ok = termos.every(function(t){ return b.indexOf(t) >= 0; });
+      o.style.display = ok ? "flex" : "none";
+      if (ok) n++;
+    });
+    contador.textContent = n === 0 ? "Nenhum carro com esse nome" : (n === 1 ? "1 carro" : n + " carros");
+  }
+  function escolher(o){
+    opcoes.forEach(function(x){ x.classList.remove("sel"); });
+    o.classList.add("sel");
+    oculto.value = o.getAttribute("data-id");
+    escolhido.textContent = "Selecionado: " + o.querySelector(".carro-nome").textContent;
+    escolhido.style.display = "block";
+    botao.disabled = false; botao.style.opacity = "1";
+  }
+  opcoes.forEach(function(o){ o.addEventListener("click", function(){ escolher(o); }); });
+  campo.addEventListener("input", filtrar);
+  campo.addEventListener("keydown", function(e){
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    var vis = opcoes.filter(function(o){ return o.style.display !== "none"; });
+    if (vis.length === 1) escolher(vis[0]);
+  });
+  document.getElementById("limpar-busca").addEventListener("click", function(){ campo.value = ""; filtrar(); campo.focus(); });
+  form.addEventListener("submit", function(e){ if (!oculto.value) { e.preventDefault(); campo.focus(); } });
+  botao.disabled = true; botao.style.opacity = ".5";
+  filtrar();
+})();
+`;
 
 async function sincronizarEstoque() {
   try {
@@ -4794,26 +4861,31 @@ app.get("/painel/chat/:tel", async (req, res) => {
       '.msgs{padding:12px;min-height:70vh}' +
       'form{position:sticky;bottom:0;background:#111;border-top:1px solid #1e1e1e;padding:10px 12px;display:flex;gap:8px}' +
       'textarea{flex:1;background:#1a1a1a;border:1px solid #2a2a2a;border-radius:7px;color:#fff;padding:8px;font-size:13px;height:44px;font-family:inherit;resize:none}' +
-      'button{background:#f0a500;color:#000;border:none;border-radius:7px;padding:0 16px;font-size:13px;font-weight:700;cursor:pointer}</style></head><body>' +
+      'button{background:#f0a500;color:#000;border:none;border-radius:7px;padding:0 16px;font-size:13px;font-weight:700;cursor:pointer}' +
+      '.carro-opcao{display:flex;flex-direction:column;align-items:flex-start;text-align:left;background:#141414;color:#e0e0e0;border:1px solid #2a2a2a;border-radius:6px;padding:10px 12px;font-weight:400;min-height:44px}' +
+      '.carro-opcao.sel{border-color:#81c784;background:#1f331f}' +
+      '.carro-nome{font-size:14px;font-weight:600}.carro-det{font-size:11px;color:#999;margin-top:2px}</style></head><body>' +
       '<header>' +
       '<a href="/painel/lista" style="color:#f0a500;text-decoration:none;font-size:20px">←</a>' +
       '<div style="flex:1"><div style="font-size:14px;font-weight:600">' + formatado + '</div></div>' +
       '<button onclick="document.getElementById(\'form-template\').style.display=\'flex\'" style="background:#1a1a1a;color:#f0a500;border:1px solid #f0a500;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer">📋 Template</button>' +
-      '<button onclick="document.getElementById(\'form-fotos\').style.display=\'flex\'" style="background:#1a1a1a;color:#81c784;border:1px solid #81c784;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer">📸 Fotos</button>' +
+      '<button onclick="document.getElementById(\'form-fotos\').style.display=\'flex\';document.getElementById(\'busca-carro\').focus()" style="background:#1a1a1a;color:#81c784;border:1px solid #81c784;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer">📸 Fotos</button>' +
       '<button onclick="document.getElementById(\'form-video\').style.display=\'flex\'" style="background:#1a1a1a;color:#64b5f6;border:1px solid #64b5f6;border-radius:6px;padding:6px 10px;font-size:11px;cursor:pointer">🎥 Vídeo</button>' +
       '</header>' +
       (referralCliente ? '<div style="background:#0d1f2d;color:#64b5f6;padding:8px 14px;font-size:11px;border-bottom:1px solid #1a3a52">📢 Veio de anúncio: ' + String(referralCliente).replace(/</g,'&lt;') + '</div>' : '') +
       '<form id="form-fotos" action="/painel/enviar-fotos" method="POST" style="display:none;padding:10px 14px;background:#1a2a1a;border-bottom:1px solid #81c784;gap:8px;flex-direction:column">' +
       '<input type="hidden" name="tel" value="' + tel + '">' +
-      '<label style="font-size:11px;color:#81c784">Selecione o veículo para enviar as fotos:</label>' +
-      '<select name="modelo_id" required style="background:#1a1a1a;border:1px solid #2a2a2a;border-radius:6px;color:#fff;padding:8px;font-size:13px">' +
-      '<option value="">-- Selecione --</option>' +
-      estoqueAtual.filter(v => v.fotos?.length > 0).map(v =>
-        '<option value="' + (v.id || limparTexto(v.modelo || '') + '_' + (v.ano || '')) + '">' +
-        limparTexto(v.modelo || '') + ' ' + (v.ano || '') + ' — ' + Number(v.km || 0).toLocaleString('pt-BR') + ' km — R$ ' + Number(v.preco || 0).toLocaleString('pt-BR') +
-        '</option>'
-      ).join('') +
-      '</select>' +
+      '<label for="busca-carro" style="font-size:11px;color:#81c784">Digite o carro (nome, ano ou código A76):</label>' +
+      '<div style="display:flex;gap:6px">' +
+      '<input type="search" id="busca-carro" placeholder="ex: onix 2019, hilux, 0582" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" style="flex:1;background:#1a1a1a;border:1px solid #2a2a2a;border-radius:6px;color:#fff;padding:10px;font-size:16px">' +
+      '<button type="button" id="limpar-busca" style="background:#1a1a1a;color:#81c784;border:1px solid #2a2a2a;border-radius:6px;padding:0 12px;font-size:16px">✕</button>' +
+      '</div>' +
+      '<div id="contador-carros" style="font-size:11px;color:#888"></div>' +
+      '<input type="hidden" name="modelo_id" id="modelo-id" value="">' +
+      '<div id="lista-carros" style="max-height:45vh;overflow-y:auto;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:4px">' +
+      htmlOpcoesFotosCrm(estoqueAtual) +
+      '</div>' +
+      '<div id="carro-escolhido" style="display:none;font-size:13px;color:#81c784;font-weight:600"></div>' +
       '<button type="submit" style="background:#81c784;color:#000;border:none;border-radius:6px;padding:8px;font-size:13px;font-weight:700;cursor:pointer">Enviar fotos pelo WhatsApp</button>' +
       '</form>' +
       '<form id="form-template" action="/painel/template" method="POST" style="display:none;padding:10px 14px;background:#1a1500;border-bottom:1px solid #f0a500;gap:8px;flex-direction:column">' +
@@ -4842,7 +4914,8 @@ app.get("/painel/chat/:tel", async (req, res) => {
       '<script>' +
       // Trava contra toque duplo: cada formulario da conversa so envia uma vez por carregamento
       // (caso 14/12: "oi" saiu 3 vezes para o cliente). O botao mostra "Enviando...".
-      'document.querySelectorAll("form").forEach(function(f){ f.addEventListener("submit", function(e){ if (f.dataset.enviando) { e.preventDefault(); return; } f.dataset.enviando = "1"; f.querySelectorAll("button[type=submit]").forEach(function(b){ b.disabled = true; b.style.opacity = ".5"; b.textContent = "Enviando..."; }); }); });' +
+      SCRIPT_BUSCA_FOTOS_CRM +
+      'document.querySelectorAll("form").forEach(function(f){ f.addEventListener("submit", function(e){ if (e.defaultPrevented) return; if (f.dataset.enviando) { e.preventDefault(); return; } f.dataset.enviando = "1"; f.querySelectorAll("button[type=submit]").forEach(function(b){ b.disabled = true; b.style.opacity = ".5"; b.textContent = "Enviando..."; }); }); });' +
       'function abrirFoto(src) { document.getElementById("lightbox-img").src = src; document.getElementById("lightbox").style.display = "flex"; }' +
       'function fecharFoto() { document.getElementById("lightbox").style.display = "none"; }' +
       'document.addEventListener("keydown", function(e) { if (e.key === "Escape") fecharFoto(); });' +
