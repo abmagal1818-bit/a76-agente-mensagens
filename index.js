@@ -2475,7 +2475,13 @@ function clienteEstaPedindoFotosDoEstoque(texto, historicoConversa) {
   // de fotos AO cliente.
   const saraPediuFotoDoCliente = /me\s+mandar?\b[\s\S]{0,25}?fotos?/i.test(ultimaRespostaLower) ||
     /consegue\s+me\s+mandar/i.test(ultimaRespostaLower);
-  if (ehConfirmacaoCurta && ultimaRespostaLower.includes("foto") && !saraPediuFotoDoCliente) return true;
+  // 2026-12-21: "sim" so pede fotos do estoque se a Clara OFERECEU mandar fotos. Antes bastava
+  // a palavra "foto" (ex.: "Recebi as fotos, ... esse km esta certo?" -> "Sim" -> foto de um
+  // Corolla para o cliente da 207 SW). Tambem nao conta logo depois de o cliente mandar fotos.
+  const claraOfereceuFotos = /\b(quer|posso|mando|te mando|envio|te envio|gostaria)\b[^.?!\n]{0,40}\bfotos?\b/i.test(ultimaRespostaLower) &&
+    !/\b(recebi|mandei|enviei|chegaram)\b[^.?!\n]{0,15}\bfotos?\b/i.test(ultimaRespostaLower);
+  const clienteAcabouDeMandarFotos = (historicoConversa || []).slice(-8).some(m => /^\s*\[(cliente enviou|sistema: a 'an[aá]lise')/i.test(String(m.content || "")) || /^\s*\{"mediaId"/.test(String(m.content || "")));
+  if (ehConfirmacaoCurta && claraOfereceuFotos && !saraPediuFotoDoCliente && !clienteAcabouDeMandarFotos) return true;
   const naoEPedido = ["te mando", "vou mandar", "vou te mandar", "ja mando", "já mando", "mando agora", "mandando foto", "vou enviar", "to mandando", "tô mandando"];
   if (naoEPedido.some(p => t.includes(p))) return false;
   const ePedido = [
@@ -2517,6 +2523,13 @@ const STOPWORDS_VEICULO = new Set([
   "ls", "sel", "cli", "cd"
 ]);
 
+function palavrasDoModelo(texto) {
+  const base = extrairPalavrasRelevantes(texto);
+  const comNumero = limparTexto(texto || "").toLowerCase().split(/\s+/)
+    .filter(p => /^\d{3}$/.test(p) || (/\d/.test(p) && /[a-z]/.test(p) && p.length >= 2 && !/^\d+([.,]\d+)?[a-z]{0,2}$/.test(p)));
+  return [...new Set([...base, ...comNumero])];
+}
+
 function extrairPalavrasRelevantes(texto) {
   return limparTexto(texto || "").toLowerCase().split(/\s+/)
     .filter(p => p.length >= 3 && !/^\d+([.,]\d+)?$/.test(p) && !STOPWORDS_VEICULO.has(p));
@@ -2542,19 +2555,30 @@ function encontrarVeiculoNoContexto(texto, historicoConversa, estoque) {
   // ("simples", "4x2", etc, já filtradas de termos genéricos acima) só reforçam o placar,
   // nunca decidem sozinhas. Isso evita que termos soltos e genéricos da versão de UM anúncio
   // (ex: "carroceria") sejam confundidos com o veículo que o cliente está falando de verdade.
+  // 2026-12-21: a marca sozinha nao identifica mais o carro (cliente da 207 SW disse
+  // "Fiat Idea" do carro de TROCA e a Clara passou a falar do Argo). Precisa bater uma
+  // palavra do MODELO; a marca so soma ponto. Nomes de modelo com numero (207, 208, A3,
+  // Q5, HB20) agora contam como palavra do modelo.
   function pontuarVeiculo(v, textoAlvo) {
-    const palavrasFortes = extrairPalavrasRelevantes(`${v.marca || ""} ${v.modeloBase || v.modelo || ""}`);
-    if (!palavrasFortes.length) return 0;
-    const acertosFortes = palavrasFortes.filter(p => contemPalavraInteira(textoAlvo, p)).length;
-    if (acertosFortes === 0) return 0;
+    const palavrasModelo = palavrasDoModelo(v.modeloBase || v.modelo || "");
+    const acertosMarca = extrairPalavrasRelevantes(v.marca || "").filter(p => contemPalavraInteira(textoAlvo, p)).length;
+    let acertosModelo = palavrasModelo.filter(p => contemPalavraInteira(textoAlvo, p)).length;
+    // Modelo de 4 digitos (Peugeot 2008/3008) so conta junto com a marca, para nao confundir com ano.
+    const primeiroToken = limparTexto(v.modeloBase || "").toLowerCase().split(/\s+/)[0] || "";
+    if (/^\d{4}$/.test(primeiroToken) && acertosMarca > 0 && contemPalavraInteira(textoAlvo, primeiroToken)) acertosModelo += 1;
+    if (acertosModelo === 0) return 0;
     const palavrasFracas = extrairPalavrasRelevantes(v.versaoTexto || "");
     const acertosFracos = palavrasFracas.filter(p => contemPalavraInteira(textoAlvo, p)).length;
-    let score = acertosFortes * 2 + acertosFracos;
+    let score = acertosModelo * 2 + acertosMarca + acertosFracos;
     if (v.ano && contemPalavraInteira(textoAlvo, String(v.ano))) score += 1;
     return score;
   }
 
-  for (const msg of mensagensRecentes.slice(0, 12)) {
+  // 2026-12-21: mensagens de sistema (analise automatica de fotos do carro de troca, nota do
+  // anuncio) e marcadores de foto do cliente nao sao o cliente falando de um carro do estoque.
+  // Uma delas fez a Clara mandar foto de um Corolla na conversa da 207 SW.
+  const ehMensagemDeSistema = (c) => /^\s*\[(sistema|cliente enviou)/i.test(String(c || "")) || /^\s*\{"mediaId"/.test(String(c || ""));
+  for (const msg of mensagensRecentes.filter(m => !ehMensagemDeSistema(m.content)).slice(0, 12)) {
     const textoMsg = (msg.content || "").toLowerCase();
     if (!textoMsg.trim()) continue;
     let melhorMatch = null, melhorScore = 0;
@@ -2565,7 +2589,7 @@ function encontrarVeiculoNoContexto(texto, historicoConversa, estoque) {
     if (melhorMatch && melhorScore >= 2) return melhorMatch;
   }
 
-  const todosTextos = mensagensRecentes.map(m => (m.content || "").toLowerCase()).join(" ");
+  const todosTextos = mensagensRecentes.filter(m => !ehMensagemDeSistema(m.content)).map(m => (m.content || "").toLowerCase()).join(" ");
   let melhorMatchGeral = null, melhorScoreGeral = 0;
   for (const v of estoque) {
     const score = pontuarVeiculo(v, todosTextos);
@@ -2797,6 +2821,7 @@ Seu papel é conversar com o interessado e qualificá-lo. O consultor entra depo
 3. Troca: se tem carro para dar na troca (modelo, ano, km).
 4. Pagamento: pergunte como ele pensa em fazer o pagamento (à vista, com entrada, com a troca). Não ofereça financiamento nem peça dados por conta própria; se ELE falar em financiar ou em parcela, siga as regras de financiamento.
 5. Visita: convide para conhecer o carro e pergunte o melhor dia e horário (seguindo a regra de agendamento acima).
+- ANTES de escolher a pergunta, releia a conversa inteira e pule o que o cliente JÁ respondeu (carro de interesse, troca, pagamento, dia/horário da visita, uso). Se ele já disse qual carro dá na troca, isso está decidido: NUNCA pergunte de novo se ele tem troca, nem ofereça "usar o carro na troca" como opção — pergunte só o que falta (por exemplo, como paga a diferença). O carro de TROCA do cliente nunca é o carro de interesse do estoque.
 - Termine TODA resposta com UMA pergunta que leve ao próximo item que ainda falta. Uma pergunta por vez, nunca duas.
 - Respostas curtas do cliente ("blz", "ok", "sim", "show", 👍) NÃO são fim de conversa: siga para o próximo item com uma pergunta, sem repetir o que já disse.
 - Se o cliente perguntar algo que não está no anúncio (ex: câmbio não informado), diga numa frase curta que vai confirmar esse ponto com a equipe e CONTINUE a conversa com a próxima pergunta. Isso não encerra o atendimento.
