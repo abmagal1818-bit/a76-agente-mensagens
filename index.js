@@ -3117,20 +3117,22 @@ function carrosNoTextoDoAnuncio(texto, estoque) {
       const anoV = Number(String(v.ano || "").slice(0, 4));
       if (!anoV || Math.abs(anoV - ano) > 1) continue;
       const palavras = palavrasDoModelo(v.modeloBase || v.modelo || "");
-      const acertosModelo = palavras.filter(p => contemPalavraInteira(alvo, p)).length;
+      const primeira = limparTexto(v.modeloBase || "").toLowerCase().split(/\s+/)[0] || "";
+      const bateNome = !!primeira && contemPalavraInteira(alvo, primeira);
+      // Nome curto (Ka) nao entra nas palavras do modelo; conta aqui quando aparece.
+      const acertosModelo = palavras.filter(p => contemPalavraInteira(alvo, p)).length + (bateNome && /[a-z]/.test(primeira) && !palavras.includes(primeira) ? 1 : 0);
       if (acertosModelo === 0) continue;
       // O nome do modelo (primeira palavra: Ranger, XC90, 207) precisa aparecer, ou entao duas
       // palavras do modelo. Ano diferente em 1 so vale com duas palavras batendo (Volvo XC90 D5
       // 2018 do anuncio nao e o XC90 T6 2019 do estoque).
-      const primeira = limparTexto(v.modeloBase || "").toLowerCase().split(/\s+/)[0] || "";
-      const bateNome = primeira && contemPalavraInteira(alvo, primeira);
       if (!bateNome && acertosModelo < 2) continue;
       if (anoV !== ano && acertosModelo < 2) continue;
       const acertosMarca = extrairPalavrasRelevantes(v.marca || "").filter(p => contemPalavraInteira(alvo, p)).length;
       const acertosVersao = extrairPalavrasRelevantes(v.versaoTexto || "").filter(p => contemPalavraInteira(alvo, p)).length;
       const score = acertosModelo * 3 + acertosMarca + acertosVersao + (anoV === ano ? 2 : 0);
       if (score > melhorScore) { melhor = v; melhorScore = score; empate = false; }
-      else if (score === melhorScore) empate = true;
+      // Dois anuncios iguais no estoque (mesmo modelo e ano) nao contam como duvida.
+      else if (score === melhorScore && (limparTexto(v.modelo).toLowerCase() !== limparTexto(melhor.modelo).toLowerCase() || String(v.ano) !== String(melhor.ano))) empate = true;
     }
     if (melhor && !empate && !achados.some(a => a.id === melhor.id)) achados.push(melhor);
     if (achados.length >= 10) break;
