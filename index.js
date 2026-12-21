@@ -5212,6 +5212,149 @@ app.post("/painel/template", async (req, res) => {
   }
 });
 
+// --- Retomada em lote (21/12/2026, pedido do Augusto) -------------------------------------
+// Lista os clientes que escreveram, receberam a resposta da Clara e não responderam mais,
+// e manda o bom dia de retomada a todos de uma vez, com intervalo entre envios.
+// - Janela de 24h aberta: texto livre da Clara (sem custo de modelo).
+// - Janela fechada: modelo followup_generico com o carro do interesse.
+// - Gravado no CRM como mensagem da Clara, para ela seguir a conversa quando o cliente responder.
+// - Fica de fora: vendido/perdido, opt-out, quem o consultor já respondeu depois da Clara,
+//   quem recebeu retomada/follow-up nos últimos 3 dias e quem a régua de 3 tentativas já encerrou.
+const TEXTO_RETOMADA_LIVRE = "Bom dia! ☀️ Aqui é a Clara, da A76 Motors. Conseguiu dar uma olhada nos carros? Me conta qual te chamou atenção, ou a faixa de valor que você procura, que eu te passo as opções certinhas 🚗";
+const RETOMADA_INTERVALO_MS = 6000;
+let retomadaEmAndamento = false;
+
+async function listarCandidatosRetomada() {
+  const agora = Date.now();
+  const desde = new Date(agora - 8 * 24 * 60 * 60 * 1000).toISOString();
+  const { data: msgs } = await supabase.from("mensagens").select("telefone, tipo, texto, criado_em").gte("criado_em", desde).order("criado_em", { ascending: true }).limit(5000);
+  const porTel = {};
+  for (const m of msgs || []) (porTel[m.telefone] = porTel[m.telefone] || []).push(m);
+  const tels = Object.keys(porTel);
+  if (!tels.length) return [];
+  const { data: clis } = await supabase.from("clientes").select("telefone, estagio, veiculo_interesse, opt_out_reativacao").in("telefone", tels);
+  const mapaCli = {}; (clis || []).forEach(c => { mapaCli[c.telefone] = c; });
+  const { data: fups } = await supabase.from("followups").select("telefone, nivel, enviado, criado_em").in("telefone", tels).eq("motivo", "sumiu");
+  const reguaEncerrada = new Set((fups || []).filter(f => (f.nivel || 1) >= NIVEL_MAXIMO_REATIVACAO && f.enviado).map(f => f.telefone));
+  const lista = [];
+  for (const tel of tels) {
+    const h = porTel[tel].filter(m => m.tipo !== "sistema");
+    if (!h.length) continue;
+    const ultima = h[h.length - 1];
+    if (!["sara", "sara_fotos"].includes(ultima.tipo)) continue; // última palavra precisa ser da Clara
+    const doCliente = h.filter(m => m.tipo === "client" || m.tipo === "client_foto");
+    if (!doCliente.length) continue; // cliente precisa ter chamado
+    const ultCli = dataBanco(doCliente[doCliente.length - 1].criado_em).getTime();
+    const cli = mapaCli[tel] || {};
+    let motivoFora = null;
+    if (["vendido", "perdido"].includes(cli.estagio)) motivoFora = "estágio " + cli.estagio;
+    else if (cli.opt_out_reativacao) motivoFora = "pediu para não receber";
+    else if (cli.estagio === "negociacao") motivoFora = "em negociação";
+    else if (reguaEncerrada.has(tel)) motivoFora = "régua de 3 tentativas encerrada";
+    else if (agora - ultCli < 2 * 60 * 60 * 1000) motivoFora = "conversa em andamento";
+    else if (h.some(m => m.tipo === "intervencao" && dataBanco(m.criado_em).getTime() > ultCli)) motivoFora = "consultor já respondeu";
+    else {
+      const ultClara = h.filter(m => m.tipo === "sara" && dataBanco(m.criado_em).getTime() > ultCli);
+      // Mais de uma mensagem da Clara depois do cliente com 1 dia de distância = já houve follow-up
+      const primeira = ultClara.length ? dataBanco(ultClara[0].criado_em).getTime() : 0;
+      const houveRetomada = ultClara.some(m => dataBanco(m.criado_em).getTime() - primeira > 12 * 60 * 60 * 1000);
+      if (houveRetomada && agora - dataBanco(ultima.criado_em).getTime() < 3 * 24 * 60 * 60 * 1000) motivoFora = "recebeu retomada nos últimos 3 dias";
+    }
+    const janelaAberta = agora - ultCli < 23.5 * 60 * 60 * 1000;
+    lista.push({
+      telefone: tel, estagio: cli.estagio || "", veiculo: cli.veiculo_interesse || "",
+      ultimaDoCliente: new Date(ultCli), nMsgsCliente: doCliente.length, janelaAberta, motivoFora,
+      fechaJanela: janelaAberta ? new Date(ultCli + 24 * 60 * 60 * 1000) : null
+    });
+  }
+  lista.sort((a, b) => b.ultimaDoCliente - a.ultimaDoCliente);
+  return lista;
+}
+
+app.get("/painel/retomada", async (req, res) => {
+  res.setHeader("Cache-Control", "no-store");
+  try {
+    const lista = await listarCandidatosRetomada();
+    const fmt = d => d ? d.toLocaleString("pt-BR", { timeZone: FUSO_BR, day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" }) : "";
+    const esc = s => String(s || "").replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+    const linha = c => '<label style="display:flex;gap:10px;padding:10px 14px;border-bottom:1px solid #1a1a1a;align-items:flex-start' + (c.motivoFora ? ';opacity:.5' : '') + '">' +
+      '<input type="checkbox" name="tel" value="' + esc(c.telefone) + '"' + (c.motivoFora ? '' : ' checked') + '>' +
+      '<div style="font-size:12px"><b style="color:#fff">' + esc(formatarTelefone(c.telefone)) + '</b> · ' + esc(c.veiculo || "sem carro definido") +
+      '<div style="color:#777">Última msg do cliente: ' + fmt(c.ultimaDoCliente) + ' · ' + c.nMsgsCliente + ' msg(s) · ' + esc(c.estagio) + '</div>' +
+      '<div style="color:' + (c.janelaAberta ? '#6c6' : '#f0a500') + '">' + (c.janelaAberta ? 'Texto livre (janela fecha ' + fmt(c.fechaJanela) + ')' : 'Modelo followup_generico') + '</div>' +
+      (c.motivoFora ? '<div style="color:#f66">Fora por padrão: ' + esc(c.motivoFora) + '</div>' : '') +
+      '</div></label>';
+    const html = `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Retomada — ${NOME_IA} CRM</title></head>` +
+      '<body style="margin:0;font-family:-apple-system,sans-serif;background:#0a0a0a;color:#e0e0e0">' +
+      `<header style="background:#111;border-bottom:1px solid #222;padding:12px 16px"><a href="/painel" style="color:#888;font-size:12px;text-decoration:none">← Pipeline</a><h1 style="font-size:16px;color:#fff;margin:6px 0 0">Bom dia de retomada</h1></header>` +
+      '<div style="padding:10px 14px;font-size:12px;color:#aaa;border-bottom:1px solid #222">Texto livre: <i>' + esc(TEXTO_RETOMADA_LIVRE) + '</i><br>Fora das 24h vai o modelo aprovado followup_generico com o carro. Envio com 6 s entre cada cliente. Quem responder antes do envio é pulado.</div>' +
+      '<form method="POST" action="/painel/retomada" onsubmit="return confirm(\'Enviar o bom dia aos clientes marcados?\')">' +
+      (lista.map(linha).join('') || '<p style="padding:20px;color:#555">Ninguém sem resposta agora.</p>') +
+      '<div style="padding:14px"><button style="background:#f0a500;border:0;padding:10px 16px;font-weight:700;border-radius:6px">Enviar aos marcados</button></div></form></body></html>';
+    res.setHeader("Content-Type", "text/html; charset=utf-8");
+    res.send(html);
+  } catch (e) { res.status(500).send("Erro: " + e.message); }
+});
+
+app.post("/painel/retomada", async (req, res) => {
+  let tels = req.body.tel || [];
+  if (!Array.isArray(tels)) tels = [tels];
+  tels = [...new Set(tels.map(t => String(t).replace(/\D/g, "")).filter(Boolean))];
+  if (!tels.length) return res.redirect("/painel/retomada");
+  if (retomadaEmAndamento) return res.send("Já existe um envio de retomada em andamento. Aguarde terminar.");
+  retomadaEmAndamento = true;
+  res.send(`<html><body style="background:#0a0a0a;color:#e0e0e0;font-family:sans-serif;padding:20px">Enviando para ${tels.length} cliente(s), um a cada 6 s. Você recebe o resumo no WhatsApp quando terminar. <a href="/painel" style="color:#f0a500">Voltar</a></body></html>`);
+  const resultado = { livre: 0, modelo: 0, pulados: [], falhas: [] };
+  try {
+    const candidatos = await listarCandidatosRetomada();
+    const mapa = {}; candidatos.forEach(c => { mapa[c.telefone] = c; });
+    for (const tel of tels) {
+      const c = mapa[tel];
+      if (!c) { resultado.pulados.push(`${formatarTelefone(tel)} (respondeu ou saiu da lista)`); continue; }
+      try {
+        await garantirHistoricoConversa(tel);
+        let wamid = null, textoRegistro;
+        const aindaAberta = Date.now() - c.ultimaDoCliente.getTime() < 23.75 * 60 * 60 * 1000;
+        if (aindaAberta) {
+          try {
+            const r = await axios.post(`https://graph.facebook.com/v25.0/${PHONE_NUMBER_ID}/messages`,
+              { messaging_product: "whatsapp", to: tel, text: { body: TEXTO_RETOMADA_LIVRE } },
+              { headers: { Authorization: `Bearer ${WHATSAPP_TOKEN}`, "Content-Type": "application/json" } });
+            wamid = r.data?.messages?.[0]?.id || null;
+            textoRegistro = TEXTO_RETOMADA_LIVRE;
+            resultado.livre++;
+          } catch (e) {
+            if (e.response?.data?.error?.code !== 131047) throw e;
+          }
+        }
+        if (!textoRegistro) {
+          // carro que já saiu do estoque não vai no modelo
+          const veiculo = (c.veiculo && veiculoAindaEstaDisponivel(c.veiculo)) ? c.veiculo : "nossos veículos";
+          const enviou = await enviarMensagemTemplate(tel, TEMPLATE_FOLLOWUP, [veiculo]);
+          if (!enviou) throw new Error("modelo não enviado");
+          wamid = typeof enviou === "string" ? enviou : null;
+          textoRegistro = `Oi! Aqui é a Clara, da A76 Motors 🚗 Passando para saber se você ainda tem interesse em ${veiculo}. Posso te mandar fotos, valores ou simular um financiamento. É só responder esta mensagem.`;
+          resultado.modelo++;
+        }
+        await salvarMensagem(tel, "sara", textoRegistro, wamid);
+        conversas[tel].push({ role: "assistant", content: textoRegistro });
+        // a retomada manual substitui o próximo follow-up "sumiu" pendente; a régua recomeça daqui a 2 dias
+        await agendarFollowUp(tel, "sumiu", c.veiculo || null, 2, 2);
+        console.log(`[Retomada] ✅ ${tel} (${aindaAberta ? "livre/modelo" : "modelo"})`);
+      } catch (e) {
+        console.error(`[Retomada] ❌ ${tel}:`, e.response?.data ? JSON.stringify(e.response.data) : e.message);
+        resultado.falhas.push(formatarTelefone(tel));
+      }
+      await new Promise(r => setTimeout(r, RETOMADA_INTERVALO_MS));
+    }
+    const resumo = `📣 Retomada enviada: ${resultado.livre + resultado.modelo} de ${tels.length} (${resultado.livre} texto livre, ${resultado.modelo} modelo).` +
+      (resultado.pulados.length ? `\nPulados: ${resultado.pulados.join(", ")}` : "") +
+      (resultado.falhas.length ? `\nFalharam: ${resultado.falhas.join(", ")}` : "");
+    console.log("[Retomada]", resumo);
+    try { await enviarTexto(NUMERO_AUGUSTO, resumo); } catch (e) { if (e.response?.data?.error?.code === 131047) { try { await entregarAvisoForaDaJanela(resumo); } catch (e2) {} } }
+  } finally { retomadaEmAndamento = false; }
+});
+
 app.get("/painel/mensagens/:from", async (req, res) => {
   try { res.json({ mensagens: await buscarMensagens(req.params.from) }); } catch (e) { res.json({ mensagens: [] }); }
 });
