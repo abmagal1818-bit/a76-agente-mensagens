@@ -1211,7 +1211,7 @@ async function salvarMensagem(telefone, tipo, texto, wamid = null) {
     console.log(`[Supabase] Salvando: ${telefone} | ${tipo}`);
     const tiposSemTruncamento = ["sara_fotos", "client_foto"];
     const ehAnaliseFotosCliente = tipo === "client" && typeof texto === "string" && texto.startsWith("[Cliente enviou");
-    const textoFinal = (tiposSemTruncamento.includes(tipo) || ehAnaliseFotosCliente) ? String(texto) : String(texto).substring(0, 500);
+    const textoFinal = (tiposSemTruncamento.includes(tipo) || ehAnaliseFotosCliente) ? String(texto) : String(texto).substring(0, 4000);
     const { data, error } = await supabase.from("mensagens").insert({
       telefone, tipo, texto: textoFinal, wamid, status_entrega: wamid ? "enviado" : null
     }).select("id").single();
@@ -1235,11 +1235,73 @@ async function atualizarStatusEntrega(wamid, novoStatus, motivoErro = null) {
   } catch (e) { console.error("[StatusEntrega] Exceção:", e.message); }
 }
 
-async function buscarMensagens(telefone) {
+async function buscarMensagens(telefone, limite = 100) {
   try {
-    const { data } = await supabase.from("mensagens").select("*").eq("telefone", telefone).order("criado_em", { ascending: false }).limit(100);
+    const { data } = await supabase.from("mensagens").select("*").eq("telefone", telefone).order("criado_em", { ascending: false }).limit(limite);
     return (data || []).reverse();
   } catch (e) { return []; }
+}
+
+// 2026-12-23: a Clara so enxergava as ultimas 20 mensagens da conversa (memoria cortada em 20
+// e historico recarregado do banco com slice(-20) em 9 lugares). Numa negociacao longa (caso
+// Rampage/Toro, 5553...7167: 89 mensagens em 7 dias) o carro de troca, o ano e a km, o nome,
+// CPF etc. ficavam para tras e ela perguntava tudo de novo. Agora a memoria guarda ate
+// HISTORICO_MAX_MSGS mensagens, o banco e lido inteiro por um unico ponto
+// (carregarHistoricoDoBanco) e a IA recebe o historico todo que cabe em HISTORICO_MAX_CHARS_IA.
+// Fotos viram marcadores curtos (antes o JSON da foto do cliente entrava como fala da Clara).
+const HISTORICO_MAX_MSGS = 200;
+const HISTORICO_MAX_CHARS_IA = 60000;
+
+function mensagemDoBancoParaIA(m) {
+  const texto = m?.texto || "";
+  if (m?.tipo === "client_foto") return { role: "user", content: "[Cliente enviou uma foto]" };
+  if (m?.tipo === "sara_fotos") {
+    let modelo = "";
+    try { modelo = JSON.parse(texto)?.modelo || ""; } catch (e) { /* texto antigo */ }
+    return { role: "user", content: `[Sistema: fotos enviadas${modelo ? ` do ${modelo}` : ""} ao cliente]` };
+  }
+  const role = (m?.tipo === "client" || m?.tipo === "sistema") ? "user" : "assistant";
+  return { role, content: texto };
+}
+
+function converterHistoricoDoBanco(msgs) {
+  const saida = [];
+  for (const m of (msgs || [])) {
+    const item = mensagemDoBancoParaIA(m);
+    if (!item.content) continue;
+    // Varias fotos seguidas do cliente viram um marcador so.
+    const anterior = saida[saida.length - 1];
+    if (m.tipo === "client_foto" && anterior && /^\[Cliente enviou (uma foto|\d+ fotos)\]$/.test(anterior.content)) {
+      const n = anterior.content === "[Cliente enviou uma foto]" ? 2 : (parseInt(anterior.content.match(/\d+/)[0], 10) + 1);
+      anterior.content = `[Cliente enviou ${n} fotos]`;
+      continue;
+    }
+    saida.push(item);
+  }
+  return saida.slice(-HISTORICO_MAX_MSGS);
+}
+
+async function carregarHistoricoDoBanco(tel) {
+  const msgs = await buscarMensagens(tel, HISTORICO_MAX_MSGS + 100);
+  return converterHistoricoDoBanco(msgs);
+}
+
+// Historico enviado pra IA: o maximo que couber no limite de caracteres, das mais novas para
+// as mais antigas. Se o primeiro item ficar sendo da Clara, abre com uma nota de sistema.
+function historicoParaIA(historico) {
+  const lista = historico || [];
+  const escolhidas = [];
+  let total = 0;
+  for (let i = lista.length - 1; i >= 0; i--) {
+    const tam = String(lista[i]?.content || "").length;
+    if (escolhidas.length && total + tam > HISTORICO_MAX_CHARS_IA) break;
+    escolhidas.unshift(lista[i]);
+    total += tam;
+  }
+  if (escolhidas.length && escolhidas[0].role !== "user") {
+    escolhidas.unshift({ role: "user", content: "[Sistema: conversa em andamento com este cliente. Continue a partir do historico abaixo.]" });
+  }
+  return escolhidas;
 }
 
 // 2026-12-21: o CRM (template de retomada, mensagem manual, fotos) e o follow-up criavam a
@@ -1249,11 +1311,7 @@ async function buscarMensagens(telefone) {
 async function garantirHistoricoConversa(tel) {
   if (conversas[tel]) return conversas[tel];
   try {
-    const msgs = await buscarMensagens(tel);
-    conversas[tel] = (msgs || []).slice(-20).map(m => ({
-      role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-      content: m.texto || ""
-    }));
+    conversas[tel] = await carregarHistoricoDoBanco(tel);
     if (conversas[tel].length) console.log(`[Histórico] Recuperado antes de envio: ${conversas[tel].length} msgs de ${tel}`);
   } catch (e) { conversas[tel] = []; }
   return conversas[tel];
@@ -1305,7 +1363,8 @@ async function notificarMudancaEstagioAutomatica(from, estagio, gatilho) {
 
 async function detectarEstagio(from, text, historico, ehRetry = false) {
   const t = text.toLowerCase();
-  const hist = (historico || []).map(m => m.content || "").join(" ").toLowerCase();
+  // Heuristica de estagio continua olhando so as 20 ultimas (como antes do historico completo).
+  const hist = (historico || []).slice(-20).map(m => m.content || "").join(" ").toLowerCase();
 
   // "já comprei" sozinho é ambíguo (pode ser "já comprei [aqui/de vocês]" — venda ganha —
   // tanto quanto "já comprei [em outro lugar]" — venda perdida). Removido daqui; só conta
@@ -2288,7 +2347,7 @@ async function enviarImagemParaAugusto(imagem, mimeType, legenda) {
 }
 
 function detectarEntradaNoHistorico(historico) {
-  const historicoTexto = (historico || []).filter(m => m.role === "user").map(m => m.content || "").join(" \n ");
+  const historicoTexto = (historico || []).slice(-20).filter(m => m.role === "user").map(m => m.content || "").join(" \n ");
   const match = historicoTexto.match(/entrada[^\d]{0,15}(r\$\s*)?([\d.,]+\s*(mil|k)?)/i)
     || historicoTexto.match(/([\d.,]+\s*(mil|k)?)\s*(de\s*)?entrada/i);
   if (!match) return null;
@@ -2297,8 +2356,7 @@ function detectarEntradaNoHistorico(historico) {
 
 async function processarDocumentosSimulacao(from, documentos, outrasAnalises = []) {
   if (!conversas[from]) {
-    const msgs = await buscarMensagens(from);
-    conversas[from] = msgs.slice(-20).map(m => ({ role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant", content: m.texto || "" }));
+    conversas[from] = await carregarHistoricoDoBanco(from);
   }
   const estado = (await carregarColetaCreditoPendente(from)) || {};
 
@@ -2565,7 +2623,7 @@ function contemPalavraInteira(texto, palavra) {
 function encontrarVeiculoNoContexto(texto, historicoConversa, estoque) {
   const mensagensRecentes = [
     { role: "user", content: texto },
-    ...(historicoConversa || []).slice().reverse()
+    ...(historicoConversa || []).slice(-20).reverse()
   ];
 
   // Palavras "fortes" (marca/modelo) precisam bater pelo menos uma vez — palavras da versão
@@ -2838,7 +2896,7 @@ Seu papel é conversar com o interessado e qualificá-lo. O consultor entra depo
 3. Troca: se tem carro para dar na troca (modelo, ano, km).
 4. Pagamento: pergunte como ele pensa em fazer o pagamento (à vista, com entrada, com a troca). Não ofereça financiamento nem peça dados por conta própria; se ELE falar em financiar ou em parcela, siga as regras de financiamento.
 5. Visita: convide para conhecer o carro e pergunte o melhor dia e horário (seguindo a regra de agendamento acima).
-- ANTES de escolher a pergunta, releia a conversa inteira e pule o que o cliente JÁ respondeu (carro de interesse, troca, pagamento, dia/horário da visita, uso). Se ele já disse qual carro dá na troca, isso está decidido: NUNCA pergunte de novo se ele tem troca, nem ofereça "usar o carro na troca" como opção — pergunte só o que falta (por exemplo, como paga a diferença). O carro de TROCA do cliente nunca é o carro de interesse do estoque.
+- ANTES de escolher a pergunta, releia a conversa inteira e pule o que o cliente JÁ respondeu (carro de interesse, troca, pagamento, dia/horário da visita, uso, e também os dados do carro de troca: modelo, ano, versão, km, financiamento/saldo; e os dados pessoais já enviados: nome, CPF, nascimento, endereço, renda, profissão). As mensagens do consultor no histórico também contam: o que ele já perguntou, propôs ou combinou está valendo. Se ele já disse qual carro dá na troca, isso está decidido: NUNCA pergunte de novo se ele tem troca, nem ofereça "usar o carro na troca" como opção — pergunte só o que falta (por exemplo, como paga a diferença). O carro de TROCA do cliente nunca é o carro de interesse do estoque.
 - Termine TODA resposta com UMA pergunta que leve ao próximo item que ainda falta. Uma pergunta por vez, nunca duas.
 - Respostas curtas do cliente ("blz", "ok", "sim", "show", 👍) NÃO são fim de conversa: siga para o próximo item com uma pergunta, sem repetir o que já disse.
 - Se o cliente perguntar algo que não está no anúncio (ex: câmbio não informado), diga numa frase curta que vai confirmar esse ponto com a equipe e CONTINUE a conversa com a próxima pergunta. Isso não encerra o atendimento.
@@ -3161,11 +3219,7 @@ async function processarComandoConsultor(from, text) {
     );
 
     if (!conversas[telefoneCliente]) {
-      const msgs = await buscarMensagens(telefoneCliente);
-      conversas[telefoneCliente] = msgs.slice(-20).map(m => ({
-        role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-        content: m.texto || ""
-      }));
+      conversas[telefoneCliente] = await carregarHistoricoDoBanco(telefoneCliente);
     }
 
     const msgSistema = `[Sistema: resultado da simulação de crédito chegou: "${resultado}". Informe ao cliente de forma natural e entusiasta (se aprovado) ou acolhedora (se negado), sem citar nomes da equipe. Convide para vir à loja fechar o negócio se aprovado.]`;
@@ -3214,11 +3268,7 @@ async function processarComandoConsultor(from, text) {
     const registroTroca = `[Sistema: o consultor confirmou a avaliação de troca em R$ ${valorTroca}. Informe esse valor ao cliente de forma natural, como o valor que conseguimos na troca do carro dele. NÃO mencione FIPE.]`;
     await salvarMensagem(telefoneAv, "sistema", registroTroca);
     if (!conversas[telefoneAv]) {
-      const msgsAv = await buscarMensagens(telefoneAv);
-      conversas[telefoneAv] = msgsAv.slice(-20).map(m => ({
-        role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-        content: m.texto || ""
-      }));
+      conversas[telefoneAv] = await carregarHistoricoDoBanco(telefoneAv);
     }
     conversas[telefoneAv].push({ role: "user", content: registroTroca });
     try {
@@ -3257,11 +3307,7 @@ async function processarComandoConsultor(from, text) {
     const registroDevolver = `[Sistema: o consultor prefere não confirmar um valor de troca agora. Pergunte ao cliente quanto ele gostaria de receber de volta pelo carro dele, de forma natural.]`;
     await salvarMensagem(telefoneDv, "sistema", registroDevolver);
     if (!conversas[telefoneDv]) {
-      const msgsDv = await buscarMensagens(telefoneDv);
-      conversas[telefoneDv] = msgsDv.slice(-20).map(m => ({
-        role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-        content: m.texto || ""
-      }));
+      conversas[telefoneDv] = await carregarHistoricoDoBanco(telefoneDv);
     }
     conversas[telefoneDv].push({ role: "user", content: registroDevolver });
     try {
@@ -3314,11 +3360,7 @@ async function processarComandoConsultor(from, text) {
     await salvarMensagem(telefoneClienteCP, "sistema", registroContraproposta);
 
     if (!conversas[telefoneClienteCP]) {
-      const msgsCP = await buscarMensagens(telefoneClienteCP);
-      conversas[telefoneClienteCP] = msgsCP.slice(-20).map(m => ({
-        role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-        content: m.texto || ""
-      }));
+      conversas[telefoneClienteCP] = await carregarHistoricoDoBanco(telefoneClienteCP);
     }
     conversas[telefoneClienteCP].push({ role: "user", content: registroContraproposta });
 
@@ -3384,11 +3426,7 @@ async function processarComandoConsultor(from, text) {
     : `[Sistema: nosso consultor não autorizou o desconto.${valorMinimo ? ` O valor mínimo que conseguimos fazer para esse veículo é R$ ${valorMinimo} — informe esse valor ao cliente como nossa melhor oferta.` : " Informe ao cliente que infelizmente o preço está firme, mas tente manter o interesse com outras vantagens como IPVA pago, facilidade de financiamento, etc."} Não mencione nomes.]`;
 
   if (!conversas[telefoneCliente]) {
-    const msgsAN = await buscarMensagens(telefoneCliente);
-    conversas[telefoneCliente] = msgsAN.slice(-20).map(m => ({
-      role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-      content: m.texto || ""
-    }));
+    conversas[telefoneCliente] = await carregarHistoricoDoBanco(telefoneCliente);
   }
   conversas[telefoneCliente].push({ role: "user", content: msgSistema });
 
@@ -3441,16 +3479,8 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
 
   if (!conversas[from]) {
     try {
-      const msgs = await buscarMensagens(from);
-      if (msgs.length > 0) {
-        conversas[from] = msgs.slice(-20).map(m => ({
-          role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant",
-          content: m.texto || ""
-        }));
-        console.log(`[Histórico] Recuperado: ${conversas[from].length} msgs de ${from}`);
-      } else {
-        conversas[from] = [];
-      }
+      conversas[from] = await carregarHistoricoDoBanco(from);
+      if (conversas[from].length) console.log(`[Histórico] Recuperado: ${conversas[from].length} msgs de ${from}`);
     } catch (e) {
       conversas[from] = [];
     }
@@ -3466,7 +3496,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     await salvarMensagem(from, "client", text);
   }
   notificarAugusto(from, text, primeiraVez).catch(() => {});
-  if (conversas[from].length > 20) conversas[from] = conversas[from].slice(-20);
+  if (conversas[from].length > HISTORICO_MAX_MSGS) conversas[from] = conversas[from].slice(-HISTORICO_MAX_MSGS);
 
   // Intervenção manual recente: se um consultor humano respondeu esse cliente há pouco
   // (via /painel/enviar, /painel/template ou /painel/intervencao), a Sara fica em modo
@@ -3690,7 +3720,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
         estado.etapa = "entrada";
         await salvarColetaCreditoPendente(from, estado);
 
-        const historicoTexto = (conversas[from] || []).map(m => m.content || "").join(" \n ");
+        const historicoTexto = (conversas[from] || []).slice(-20).map(m => m.content || "").join(" \n ");
         const matchEntradaPrevia = historicoTexto.match(/entrada[^\d]{0,15}(r\$\s*)?([\d.,]+\s*(mil|k)?)/i)
           || historicoTexto.match(/([\d.,]+\s*(mil|k)?)\s*(de\s*)?entrada/i);
 
@@ -3946,7 +3976,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
         model: "claude-sonnet-5-5",
         max_tokens: 1500,
         system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual, avisouHorario),
-        messages: conversas[from].slice(-30)
+        messages: historicoParaIA(conversas[from])
       },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
@@ -3962,7 +3992,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
           model: "claude-sonnet-5-5",
           max_tokens: 2500,
           system: SYSTEM_PROMPT(fipeInfo, aprendizadosExtra, carroNaoDisponivel, clienteAindaTemPendente, veiculosAmbiguos, modeloBuscado, versaoIncerta, veiculoAtual, avisouHorario) + "\n\nIMPORTANTE: responda em no maximo 4 linhas curtas de WhatsApp.",
-          messages: conversas[from].slice(-30)
+          messages: historicoParaIA(conversas[from])
         },
         { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
       );
@@ -3979,7 +4009,7 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
     }
     reply = await bloquearSeParcelaSemSimulacaoReal(from, reply);
     reply = bloquearPromessaEstoqueFuturo(reply);
-    reply = bloquearAdjetivoZeradoComKmAlto(reply, todosTextos.join(" "));
+    reply = bloquearAdjetivoZeradoComKmAlto(reply, todosTextos.slice(-20).join(" "));
     reply = removerTelefoneProibido(reply);
     reply = removerAvisoHorarioRepetido(reply, avisouHorario);
 
@@ -4446,10 +4476,7 @@ app.post("/webhook", async (req, res) => {
         console.log(`Texto de ${from}: ${text}`);
         if (textoReferral) {
           if (!conversas[from]) {
-            const msgsExistentesReferral = await buscarMensagens(from);
-            conversas[from] = msgsExistentesReferral.length > 0
-              ? msgsExistentesReferral.slice(-20).map(m => ({ role: (m.tipo === "client" || m.tipo === "sistema") ? "user" : "assistant", content: m.texto || "" }))
-              : [];
+            conversas[from] = await carregarHistoricoDoBanco(from);
           }
           if (conversas[from].length === 0) {
             conversas[from].push({ role: "user", content: textoReferral });
@@ -4700,6 +4727,12 @@ app.post("/registrar-mensagem", async (req, res) => {
     if (error) {
       console.error("[Mensagem] ERRO ao gravar mensagem:", error.message);
       return res.status(500).json({ ok: false, erro: error.message });
+    }
+    // 2026-12-23: mensagem gravada por fora (n8n etc.) entra tambem na memoria da Clara, se a
+    // conversa ja estiver carregada; senao a Clara nao sabia dela ate reiniciar.
+    if (conversas[numero]) {
+      const itemMemoria = mensagemDoBancoParaIA({ tipo: tipo || "sara", texto });
+      if (itemMemoria.content) conversas[numero].push(itemMemoria);
     }
     console.log(`[Mensagem] OK gravada: ${numero} (${tipo || "sara"})`);
     res.json({ ok: true });
