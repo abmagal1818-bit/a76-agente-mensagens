@@ -3106,12 +3106,20 @@ function carrosNoTextoDoAnuncio(texto, estoque) {
     .replace(/#[\wÀ-ú]+/g, " ")
     .split(/\n|•|;|,|\||\s+e\s+/i)
     .map(t => t.split(":").pop())
-    .map(t => t.replace(/[—–-]?\s*R\$\s*[\d.,]+(\s*mil)?/gi, " ").replace(/[^\p{L}\p{N}\s.\-/]/gu, " ").replace(/\s+/g, " ").trim())
-    .filter(t => /\b(19[89]\d|20[0-3]\d)\b/.test(t));
+    .map(t => {
+      // Preco do trecho (R$ 249.990) ajuda a separar versoes parecidas do mesmo modelo.
+      const mp = t.match(/R\$\s*([\d.]+)(?:,\d{2})?/i);
+      const preco = mp ? Number(mp[1].replace(/\./g, "")) : 0;
+      const texto = t.replace(/[—–-]?\s*R\$\s*[\d.,]+(\s*mil)?/gi, " ").replace(/[^\p{L}\p{N}\s.\-/]/gu, " ").replace(/\s+/g, " ").trim();
+      return { texto, preco };
+    })
+    .filter(t => /\b(19[89]\d|20[0-3]\d)\b/.test(t.texto));
   const achados = [];
-  for (const trecho of trechos) {
+  for (const { texto: trecho, preco: precoTrecho } of trechos) {
     const alvo = trecho.toLowerCase();
-    const ano = Number(alvo.match(/\b(19[89]\d|20[0-3]\d)\b/)[1]);
+    // O ano e o ultimo numero de ano do trecho (no "Peugeot 2008 Griffe 2017" o 2008 e o modelo).
+    const anos = alvo.match(/\b(19[89]\d|20[0-3]\d)\b/g);
+    const ano = Number(anos[anos.length - 1]);
     let melhor = null, melhorScore = 0, empate = false;
     for (const v of lista) {
       const anoV = Number(String(v.ano || "").slice(0, 4));
@@ -3129,7 +3137,10 @@ function carrosNoTextoDoAnuncio(texto, estoque) {
       if (anoV !== ano && acertosModelo < 2) continue;
       const acertosMarca = extrairPalavrasRelevantes(v.marca || "").filter(p => contemPalavraInteira(alvo, p)).length;
       const acertosVersao = extrairPalavrasRelevantes(v.versaoTexto || "").filter(p => contemPalavraInteira(alvo, p)).length;
-      const score = acertosModelo * 3 + acertosMarca + acertosVersao + (anoV === ano ? 2 : 0);
+      const precoV = Math.round(Number(v.preco || 0));
+      const naoBatem = palavras.filter(p => !contemPalavraInteira(alvo, p)).length;
+      const score = acertosModelo * 3 + acertosMarca + acertosVersao + (anoV === ano ? 2 : 0)
+        + (precoTrecho && precoV === precoTrecho ? 3 : 0) - naoBatem * 0.1;
       if (score > melhorScore) { melhor = v; melhorScore = score; empate = false; }
       // Dois anuncios iguais no estoque (mesmo modelo e ano) nao contam como duvida.
       else if (score === melhorScore && (limparTexto(v.modelo).toLowerCase() !== limparTexto(melhor.modelo).toLowerCase() || String(v.ano) !== String(melhor.ano))) empate = true;
@@ -3138,6 +3149,39 @@ function carrosNoTextoDoAnuncio(texto, estoque) {
     if (achados.length >= 10) break;
   }
   return achados;
+}
+// 2026-12-28: anuncio sem texto (so "A76 Motors") de campanha em Reel ou carrossel. A Meta nao
+// deixa ler o anuncio pelo id, mas o n8n ("A76 - Legendas das campanhas do Instagram para a
+// Clara") grava em a76.instagram_campanhas as legendas dos posts da A76 que listam varios carros.
+// Sem saber qual dos posts virou o anuncio, a Clara usa as campanhas dos ultimos 14 dias: uma so
+// vira a lista do anuncio; varias viram as selecoes (titulo + alguns carros) para o cliente escolher.
+let cacheCampanhas = { em: 0, grupos: [] };
+async function campanhasRecentesComCarros() {
+  if (Date.now() - cacheCampanhas.em < 10 * 60 * 1000) return cacheCampanhas.grupos;
+  try {
+    const desde = new Date(Date.now() - 14 * 24 * 3600 * 1000).toISOString();
+    const { data, error } = await supabase.from("instagram_campanhas").select("shortcode, legenda, publicado_em")
+      .gte("publicado_em", desde).order("publicado_em", { ascending: false }).limit(20);
+    if (error) { console.error("[Campanhas] Erro ao buscar:", error.message); return []; }
+    const vistos = new Set();
+    const grupos = [];
+    for (const c of data || []) {
+      const titulo = limparTexto(String(c.legenda || "").split("\n").find(l => l.trim()) || "").replace(/^[\s\-—–:]+/, "").trim();
+      const chave = normalizarBusca(titulo);
+      if (!chave || vistos.has(chave)) continue; // o mesmo post sai em Reel e em carrossel
+      vistos.add(chave);
+      const carros = carrosNoTextoDoAnuncio(c.legenda);
+      if (carros.length >= 2) grupos.push({ titulo, carros, shortcode: c.shortcode });
+      if (grupos.length >= 4) break;
+    }
+    cacheCampanhas = { em: Date.now(), grupos };
+    return grupos;
+  } catch (e) { console.error("[Campanhas] Exceção:", e.message); return []; }
+}
+function notaSelecoesDaCampanha(grupos) {
+  const linhaCarro = v => `${limparTexto(v.modelo).split(/\s+/).slice(0, 5).join(" ")} ${v.ano || ""} R$ ${Number(v.preco || 0).toLocaleString("pt-BR")}`;
+  const blocos = grupos.map(g => `- ${g.titulo}: ${g.carros.map(linhaCarro).join("; ")}`).join("\n");
+  return `[Sistema: este cliente chegou via anúncio patrocinado do Instagram/Facebook de uma campanha da A76 (Reel ou carrossel com vários carros). O anúncio não diz qual das seleções ele viu. Seleções no ar agora, com os carros que ainda estão no estoque:\n${blocos}\nNa primeira resposta, depois da saudação, diga em uma frase quais seleções estão no ar (só a faixa de cada uma, sem listar todos os carros) e pergunte qual delas ou qual carro chamou a atenção dele. Quando ele disser, siga com os carros daquela seleção. NÃO pergunte "qual carro você viu no anúncio" sem dar as opções.]`;
 }
 async function processarComandoAnuncio(text) {
   const m = String(text).trim().match(/^AN[UÚ]NCIOS?\b\s*(\S+)?\s*([\s\S]*)$/i);
@@ -4460,9 +4504,17 @@ app.post("/webhook", async (req, res) => {
           carrosDoAnuncio.push(...estoqueAtual.filter(v => r.ids.map(String).includes(String(v.id))));
         }
       }
+      let gruposCampanha = [];
+      if (!carrosDoAnuncio.length && anuncioGeral && !anuncioCarros?.cadastrado) {
+        gruposCampanha = await campanhasRecentesComCarros();
+        if (gruposCampanha.length === 1) carrosDoAnuncio = gruposCampanha[0].carros;
+      }
       if (carrosDoAnuncio.length) {
         textoReferral = notaCarrosDoAnuncio(carrosDoAnuncio);
         console.log(`[AnuncioCarros] Lead de ${from} pelo anúncio ${sourceIdAnuncio}: ${carrosDoAnuncio.length} carro(s) do anúncio`);
+      } else if (gruposCampanha.length > 1) {
+        textoReferral = notaSelecoesDaCampanha(gruposCampanha);
+        console.log(`[AnuncioCarros] Lead de ${from} pelo anúncio ${sourceIdAnuncio}: ${gruposCampanha.length} seleções de campanha recentes`);
       } else if (anuncioGeral && sourceIdAnuncio && !anuncioCarros?.cadastrado) {
         avisarAnuncioSemCarros(sourceIdAnuncio, headline, from).catch(() => {});
       }
