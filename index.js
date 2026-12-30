@@ -1502,6 +1502,13 @@ async function agendarFollowUpHoras(telefone, motivo, veiculoInteresse, horasAgu
   } catch (e) { console.error("[FollowUp] Erro:", e.message); }
 }
 
+async function veiculoInteresseDoCRM(telefone) {
+  try {
+    const { data } = await supabase.from("clientes").select("veiculo_interesse").eq("telefone", telefone).limit(1);
+    return data?.[0]?.veiculo_interesse || null;
+  } catch (e) { return null; }
+}
+
 async function detectarLeadFrio(from, text, historicoConversa) {
   try {
     const t = text.toLowerCase();
@@ -1517,7 +1524,10 @@ async function detectarLeadFrio(from, text, historicoConversa) {
     if (!motivo && frasesSemInteresse.some(f => t.includes(f))) { motivo = "sem_interesse"; dias = 7; }
     if (!motivo) return;
     const vm = historico.match(/\b(?:evoque|jetta|compass|corolla|civic|tracker|creta|tucson|renegade|hilux|ranger|voyage|gol|onix|polo|hb20|argo|sandero|kwid|cerato|cobalt|palio|asx|yaris|mobi|virtus|captur|tcross|t-cross|strada|s10|duster|kicks|spin|ecosport|fox|up|saveiro|montana|tiguan|bmw|mercedes|audi|honda|toyota|hyundai|kia|nissan|fiat|chevrolet|volkswagen|ford|renault|peugeot|citroen|mitsubishi|land rover|jeep|byd|dolphin mini|dolphin|haval|caoa chery|chery|jac|great wall|volvo|porsche|lexus|jaguar|ram|dodge)\b/i);
-    await agendarFollowUp(from, motivo, vm ? vm[0] : null, dias);
+    // 2026-12-30: o carro da ficha (CRM) vem antes da primeira marca achada no texto. A busca
+    // por marca pegava "volkswagen" do Gol da lista do anuncio numa conversa sobre a Meriva.
+    const veiculoCRM = await veiculoInteresseDoCRM(from);
+    await agendarFollowUp(from, motivo, veiculoCRM || (vm ? vm[0] : null), dias);
   } catch (e) { console.error("[FollowUp] Erro:", e.message); }
 }
 
@@ -1530,11 +1540,8 @@ async function verificarClientesSumidos() {
         if (!data?.length) {
           const hist = (conversas[telefone] || []).map(m => m.content || "").join(" ").toLowerCase();
           const vm = hist.match(/\b(?:evoque|jetta|compass|corolla|civic|tracker|creta|tucson|renegade|hilux|ranger|voyage|gol|onix|polo|hb20|argo|sandero|kwid|cerato|cobalt|palio|asx|yaris|mobi|virtus|captur|tcross|t-cross|strada|s10|duster|kicks|spin|ecosport|fox|up|saveiro|montana|tiguan|bmw|mercedes|audi|honda|toyota|hyundai|kia|nissan|fiat|chevrolet|volkswagen|ford|renault|peugeot|citroen|mitsubishi|land rover|jeep|byd|dolphin mini|dolphin|haval|caoa chery|chery|jac|great wall|volvo|porsche|lexus|jaguar|ram|dodge)\b/i);
-          let veiculoInteresse = vm ? vm[0] : null;
-          if (!veiculoInteresse) {
-            const { data: cli } = await supabase.from("clientes").select("veiculo_interesse").eq("telefone", telefone).limit(1);
-            veiculoInteresse = cli?.[0]?.veiculo_interesse || null;
-          }
+          // 2026-12-30: carro da ficha (CRM) primeiro; a marca achada no texto so se a ficha estiver vazia.
+          const veiculoInteresse = (await veiculoInteresseDoCRM(telefone)) || (vm ? vm[0] : null);
           await agendarFollowUp(telefone, "sumiu", veiculoInteresse, 2, 1);
           await atualizarEstagio(telefone, "frio");
         }
@@ -2620,10 +2627,21 @@ function contemPalavraInteira(texto, palavra) {
   return new RegExp(`\\b${escapada}\\b`, "i").test(texto);
 }
 
+// Palavras de versao que estao no STOPWORDS (nao identificam o carro sozinhas), mas que
+// separam versoes do mesmo modelo: "Onix Plus" x "Onix LT". 2026-12-30: com elas ignoradas, as
+// 4 opcoes de Onix empatavam e ganhava a primeira do estoque (ficha com Onix LT 2014 quando o
+// cliente escolheu o Onix Plus LT 2023).
+const PALAVRAS_DE_VERSAO = new Set(["plus", "lt", "ltz", "ls", "turbo", "sel", "gls", "glx", "exl", "dlx", "cvt", "comfort", "confort", "cd", "top", "full", "cabine"]);
+
 function encontrarVeiculoNoContexto(texto, historicoConversa, estoque) {
+  // 2026-12-30: janela de 30 mensagens (antes 20, e so as 12 mais novas eram lidas uma a uma).
+  // A coleta de credito (nome, CPF, nascimento, CNH, entrada) ocupa ~11 mensagens sem carro
+  // nenhum; a mensagem onde o cliente escolheu o carro ficava de fora e a soma de todos os
+  // textos dava o carro mais citado no inicio da conversa (Golf do anuncio no lugar do Ka Sedan
+  // do Maiquel; Palio Weekend no lugar da Meriva da Thays, 26/12).
   const mensagensRecentes = [
     { role: "user", content: texto },
-    ...(historicoConversa || []).slice(-20).reverse()
+    ...(historicoConversa || []).slice(-30).reverse()
   ];
 
   // Palavras "fortes" (marca/modelo) precisam bater pelo menos uma vez — palavras da versão
@@ -2641,36 +2659,71 @@ function encontrarVeiculoNoContexto(texto, historicoConversa, estoque) {
     // Modelo de 4 digitos (Peugeot 2008/3008) so conta junto com a marca, para nao confundir com ano.
     const primeiroToken = limparTexto(v.modeloBase || "").toLowerCase().split(/\s+/)[0] || "";
     if (/^\d{4}$/.test(primeiroToken) && acertosMarca > 0 && contemPalavraInteira(textoAlvo, primeiroToken)) acertosModelo += 1;
+    // 2026-12-30: nome de modelo de 2 letras (Ka, Up) nao entra em palavrasDoModelo; conta aqui.
+    if (/^[a-z]{2}$/.test(primeiroToken) && !STOPWORDS_VEICULO.has(primeiroToken) && contemPalavraInteira(textoAlvo, primeiroToken)) acertosModelo += 1;
     if (acertosModelo === 0) return 0;
     const palavrasFracas = extrairPalavrasRelevantes(v.versaoTexto || "");
     const acertosFracos = palavrasFracas.filter(p => contemPalavraInteira(textoAlvo, p)).length;
-    let score = acertosModelo * 2 + acertosMarca + acertosFracos;
+    const tokensModelo = limparTexto(v.modeloBase || v.modelo || "").toLowerCase().split(/\s+/);
+    const acertosVersaoModelo = [...new Set(tokensModelo.filter(p => PALAVRAS_DE_VERSAO.has(p)))].filter(p => contemPalavraInteira(textoAlvo, p)).length;
+    let score = acertosModelo * 2 + acertosMarca + acertosFracos + acertosVersaoModelo;
     if (v.ano && contemPalavraInteira(textoAlvo, String(v.ano))) score += 1;
     return score;
+  }
+
+  const chave = (v) => `${limparTexto(v.modelo || "").toLowerCase()}|${v.ano || ""}`;
+  // Melhor carro de um texto. Empate entre carros diferentes (mesmo modelo e ano repetidos no
+  // estoque nao contam) devolve a lista empatada, para desempatar nas mensagens mais antigas.
+  function melhoresNoTexto(textoAlvo, candidatos) {
+    let melhorScore = 0, melhores = [];
+    for (const v of candidatos) {
+      const score = pontuarVeiculo(v, textoAlvo);
+      if (score > melhorScore) { melhorScore = score; melhores = [v]; }
+      else if (score === melhorScore && score > 0) melhores.push(v);
+    }
+    const distintos = [];
+    for (const v of melhores) if (!distintos.some(d => chave(d) === chave(v))) distintos.push(v);
+    return { melhorScore, melhores: distintos };
+  }
+
+  function desempatar(textoAlvo, candidatos) {
+    let melhor = null, melhorScore = 0, empate = false;
+    for (const v of candidatos) {
+      const tokens = limparTexto(v.modeloBase || v.modelo || "").toLowerCase().split(/\s+/);
+      const palavras = [...new Set([...palavrasDoModelo(v.modeloBase || v.modelo || ""), ...tokens.filter(p => PALAVRAS_DE_VERSAO.has(p))])];
+      let score = palavras.filter(p => contemPalavraInteira(textoAlvo, p)).length;
+      if (v.ano && contemPalavraInteira(textoAlvo, String(v.ano))) score += 1;
+      if (score > melhorScore) { melhor = v; melhorScore = score; empate = false; }
+      else if (score === melhorScore && score > 0) empate = true;
+    }
+    return (melhor && !empate) ? melhor : null;
   }
 
   // 2026-12-21: mensagens de sistema (analise automatica de fotos do carro de troca, nota do
   // anuncio) e marcadores de foto do cliente nao sao o cliente falando de um carro do estoque.
   // Uma delas fez a Clara mandar foto de um Corolla na conversa da 207 SW.
   const ehMensagemDeSistema = (c) => /^\s*\[(sistema|cliente enviou)/i.test(String(c || "")) || /^\s*\{"mediaId"/.test(String(c || ""));
-  for (const msg of mensagensRecentes.filter(m => !ehMensagemDeSistema(m.content)).slice(0, 12)) {
-    const textoMsg = (msg.content || "").toLowerCase();
-    if (!textoMsg.trim()) continue;
-    let melhorMatch = null, melhorScore = 0;
-    for (const v of estoque) {
-      const score = pontuarVeiculo(v, textoMsg);
-      if (score > melhorScore) { melhorScore = score; melhorMatch = v; }
+  const textosValidos = mensagensRecentes.filter(m => !ehMensagemDeSistema(m.content)).map(m => (m.content || "").toLowerCase()).filter(t => t.trim());
+  for (let i = 0; i < textosValidos.length; i++) {
+    const { melhorScore, melhores } = melhoresNoTexto(textosValidos[i], estoque);
+    if (!melhores.length || melhorScore < 2) continue;
+    if (melhores.length === 1) return melhores[0];
+    // Empate (ex: lista com 3 Onix, ou "pagamento do Onix"): desempata pelas mensagens mais
+    // novas (a resposta do cliente a lista: "Plus lt", "o de 2023") e depois pelas mais antigas.
+    // So contam versao, ano e palavras do modelo entre os empatados. Se nada separar, devolve
+    // null: melhor nao trocar o carro da ficha do que chutar o primeiro do estoque.
+    const ordem = [...Array.from({ length: i }, (_, k) => i - 1 - k), ...Array.from({ length: textosValidos.length - i - 1 }, (_, k) => i + 1 + k)];
+    for (const j of ordem) {
+      const unico = desempatar(textosValidos[j], melhores);
+      if (unico) return unico;
     }
-    if (melhorMatch && melhorScore >= 2) return melhorMatch;
+    return null;
   }
 
-  const todosTextos = mensagensRecentes.filter(m => !ehMensagemDeSistema(m.content)).map(m => (m.content || "").toLowerCase()).join(" ");
-  let melhorMatchGeral = null, melhorScoreGeral = 0;
-  for (const v of estoque) {
-    const score = pontuarVeiculo(v, todosTextos);
-    if (score > melhorScoreGeral) { melhorScoreGeral = score; melhorMatchGeral = v; }
-  }
-  if (melhorMatchGeral && melhorScoreGeral >= 2) return melhorMatchGeral;
+  // Ultimo recurso: soma de todos os textos, so quando da um carro sem empate.
+  const todosTextos = textosValidos.join(" ");
+  const geral = melhoresNoTexto(todosTextos, estoque);
+  if (geral.melhores.length === 1 && geral.melhorScore >= 2) return geral.melhores[0];
 
   return null;
 }
@@ -3104,6 +3157,11 @@ function carrosNoTextoDoAnuncio(texto, estoque) {
   const lista = estoque || estoqueAtual;
   const trechos = String(texto || "")
     .replace(/#[\wÀ-ú]+/g, " ")
+    // 2026-12-30: legenda com todos os carros numa linha so, separados so pelo preco
+    // ("Onix Plus LT 1.0 2023 - 40.000 km - R$ 63.990 Fiat Uno ... R$ 29.990 ..."). Sem quebrar
+    // depois de cada preco, a linha inteira virava um trecho e so o ultimo carro (Golf 2015)
+    // era lido; a Clara dizia ao cliente que o anuncio era do Golf (Maiquel e lead do Onix, 30/12).
+    .replace(/(R\$\s*\d[\d.]*(?:,\d{2})?(?:\s*mil)?)/gi, "$1\n")
     .split(/\n|•|;|,|\||\s+e\s+/i)
     .map(t => t.split(":").pop())
     .map(t => {
@@ -3820,8 +3878,11 @@ async function processarMensagem(from, text, tentativasAnteriores = 0) {
 
       estado.entrada = entradaValor;
 
-      let nomeVeiculo = null;
-      const veiculoDoEstoque = encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
+      // 2026-12-30: o carro guardado quando a coleta comecou (cliente acabou de dizer que quer
+      // financiar aquele carro) vale primeiro. Antes o carro era procurado de novo no fim, depois
+      // de 10 mensagens de nome/CPF/nascimento, e saia o carro errado na ficha.
+      let nomeVeiculo = estado.veiculo || null;
+      const veiculoDoEstoque = nomeVeiculo ? null : encontrarVeiculoNoContexto(text, conversas[from], estoqueAtual);
       if (veiculoDoEstoque) {
         nomeVeiculo = `${limparTexto(veiculoDoEstoque.modelo)} ${veiculoDoEstoque.ano || ""}`.trim();
       }
