@@ -1670,11 +1670,16 @@ async function gerarMensagemFollowUp(followup) {
   try {
     const veiculo = followup.veiculo_interesse || "nossos veículos";
     const nivel = followup.nivel || 1;
-    const promptsSumiu = {
+    const promptsSumiuSemCarro = {
+      1: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Cliente parou de responder há poucos dias. Mensagem curta e leve para retomar, sem cobrar, perguntando se pode ajudar a encontrar um carro. Máximo 2 linhas.`,
+      2: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Cliente sumiu depois de falar com a loja. Pergunte se ainda está procurando carro e se pode ajudar. Máximo 3 linhas.`,
+      3: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Última tentativa de retomar contato — cliente sumiu há mais de uma semana. Pergunte de forma direta e educada se ainda está procurando carro, para não insistir mais se não estiver. Máximo 2 linhas.`
+    };
+    const promptsSumiu = followup.veiculo_interesse ? {
       1: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Cliente parou de responder sobre ${veiculo} há poucos dias. Mensagem curta e leve para retomar, sem cobrar. Máximo 2 linhas.`,
       2: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Cliente sumiu depois de demonstrar interesse no ${veiculo}. Mencione que o carro ainda está disponível e pergunte se ainda tem interesse. Máximo 3 linhas.`,
       3: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Última tentativa de retomar contato sobre o ${veiculo} — cliente sumiu há mais de uma semana. Pergunte de forma direta e educada se ainda tem interesse, para não insistir mais se não tiver. Máximo 2 linhas.`
-    };
+    } : promptsSumiuSemCarro;
     const prompts = {
       vai_pensar: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Cliente interessado em ${veiculo} disse que ia pensar. Mensagem curta e calorosa, sem pressionar. Máximo 3 linhas.`,
       achou_caro: `Você é ${NOME_IA}, vendedora da ${NOME_EMPRESA}. Cliente achou ${veiculo} caro. Pergunte qual parcela cabe no orçamento. Máximo 3 linhas.`,
@@ -1685,7 +1690,7 @@ async function gerarMensagemFollowUp(followup) {
     };
     const instrucaoFormato = "\n\nIMPORTANTE: responda APENAS com o texto puro da mensagem que sera enviada direto pro cliente no WhatsApp. NAO inclua titulo, cabecalho (nada de \"# Mensagem...\"), marcacao markdown, comentarios explicando a abordagem, nem mais de uma opcao/alternativa de mensagem. So a mensagem final, pronta pra mandar, nada antes nem depois dela.";
     const res = await axios.post("https://api.anthropic.com/v1/messages",
-      { model: "claude-haiku-4-5", max_tokens: 150, messages: [{ role: "user", content: (prompts[followup.motivo] || prompts.vai_pensar) + (followup.veiculo_interesse ? "" : "\n\nIMPORTANTE: nao sabemos qual veiculo especifico e o de interesse do cliente. NAO cite nem invente nenhuma marca ou modelo de carro por nome - fale de forma generica (\"nossos veiculos\", \"o carro que voce viu\").") + instrucaoFormato }] },
+      { model: "claude-haiku-4-5", max_tokens: 150, messages: [{ role: "user", content: (prompts[followup.motivo] || prompts.vai_pensar) + (followup.veiculo_interesse ? "" : "\n\nIMPORTANTE: nao sabemos qual veiculo especifico e o de interesse do cliente. NAO cite nem invente nenhuma marca ou modelo de carro por nome, e NAO diga que algum carro esta disponivel - fale de forma generica (\"nossos veiculos\").") + instrucaoFormato }] },
       { headers: { "x-api-key": CLAUDE_API_KEY, "anthropic-version": "2023-06-01", "content-type": "application/json" } }
     );
     const textoIAFollowUp = extrairTextoClaude(res.data);
@@ -1758,6 +1763,12 @@ async function processarFollowUpsPendentes() {
           await supabase.from("followups").update({ veiculo_interesse: veiculoAtualCliente }).eq("id", followup.id);
         }
       } catch (e) { console.error("[FollowUp] Erro ao ler veículo atual do cliente:", e.message); }
+
+      if (followup.veiculo_interesse && nomeVeiculoSoMarca(followup.veiculo_interesse)) {
+        console.log(`[FollowUp] Só marca, vai genérico: ${followup.telefone} — ${followup.veiculo_interesse}`);
+        followup.veiculo_interesse = null;
+        await supabase.from("followups").update({ veiculo_interesse: null }).eq("id", followup.id);
+      }
 
       if (followup.veiculo_interesse && !veiculoAindaEstaDisponivel(followup.veiculo_interesse)) {
         await supabase.from("followups").update({ enviado: true }).eq("id", followup.id);
@@ -1956,6 +1967,18 @@ function modelosCentraisEstoque(v) {
     .filter(t => !MARCAS_VEICULO.has(t) && !/^\d+[.,]\d+$/.test(t));
   if (!tokens.length) return [];
   return PREFIXOS_MODELO.has(tokens[0]) && tokens[1] ? [tokens[0], tokens[1]] : [tokens[0]];
+}
+
+// 01/01: interesse salvo só como marca ("audi", "volkswagen") quase sempre vem de um palpite: a
+// primeira marca achada no histórico, muitas vezes na lista de carros do anúncio. Caso real 1/1/2027:
+// cliente do anúncio do e-tron recebeu "o Audi que mostramos ainda está disponível", e outra cliente,
+// que só perguntou se a loja aluga carro, recebeu "aquele Audi que mostramos". Lembrete assim vai
+// genérico: sem marca e sem dizer que um carro está disponível.
+function nomeVeiculoSoMarca(nomeVeiculo) {
+  const tokens = tokensVeiculo(nomeVeiculo);
+  if (!tokens.length) return false;
+  const resto = tokens.filter(t => !MARCAS_VEICULO.has(t) && !/^\d+([.,]\d+)?$/.test(t) && !/^\d+v$/.test(t));
+  return !resto.length && marcasNoNome(tokens).length > 0;
 }
 
 function veiculoAindaEstaDisponivel(nomeVeiculo) {
